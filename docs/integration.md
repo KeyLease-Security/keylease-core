@@ -251,7 +251,7 @@ last segment is the `**` wildcard. A `*` segment matches any single topic.
 | Event | Topics (in order) | Payload-only fields | Filter |
 | --- | --- | --- | --- |
 | `lease_created` | name, `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` | `--topic "AAAADwAAAA1sZWFzZV9jcmVhdGVkAAAA,*"` |
-| `lease_settled` | name, `lease_id` | `provider`, `verified_calls`, `payout`, `refund` | `--topic "AAAADwAAAA1sZWFzZV9zZXR0bGVkAAAA,*"` |
+| `lease_settled` | name, `lease_id` | `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund` | `--topic "AAAADwAAAA1sZWFzZV9zZXR0bGVkAAAA,*"` |
 | `lease_revoked` | name, `lease_id` | `consumer`, `refund` | `--topic "AAAADwAAAA1sZWFzZV9yZXZva2VkAAAA,*"` |
 | `service_registered` | name, `service_id` | `provider`, `rate_per_call`, `endpoint_hash` | `--topic "AAAADwAAABJzZXJ2aWNlX3JlZ2lzdGVyZWQAAA==,*"` |
 | `service_status_changed` | name, `service_id` | `provider`, `is_active` | `--topic "AAAADwAAABZzZXJ2aWNlX3N0YXR1c19jaGFuZ2VkAAA=,*"` |
@@ -507,7 +507,7 @@ The indexer matches on the contract's real event structure:
 - **Topic 1**: Lease identifier (`u64`).
 - **Value**: Event data map containing:
   - `lease_created`: `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`.
-  - `lease_settled`: `provider`, `verified_calls`, `payout`, `refund`.
+  - `lease_settled`: `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund`.
 
 When a `lease_settled` event is observed, the indexer reconciles the stored record, updates its status
 to `Settled`, and outputs the recorded payout and refund amounts.

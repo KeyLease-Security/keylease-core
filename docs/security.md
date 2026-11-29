@@ -67,11 +67,13 @@ take more than it is owed, and it cannot prevent the consumer's refund.
     therefore never be listed at a price that cannot fund even the smallest
     (one-call) lease, and the worst legal `rate × calls` product stays far inside
     `i128`, so a consumer's quote is always the amount that moves.
-11. **The admin cannot redirect user funds.** It can call `set_token`, the
-    upgrade entry points, the admin-rotation entry points and
-    `resolve_challenge`. Resolution only chooses between the provider's
-    proposal and a full consumer refund; there is no path that pays an arbitrary
-    recipient.
+11. **The admin cannot redirect user funds beyond the capped protocol fee.** It
+    can call `set_token`, `set_protocol_fee` (capped at 1,000 bps and charged only
+    on provider earnings at settlement), the upgrade entry points, the
+    admin-rotation entry points and `resolve_challenge`. Resolution only chooses
+    between the provider's proposal and a full consumer refund; apart from the
+    configured fee recipient and the split already recorded on chain, there is no
+    path that pays an arbitrary recipient.
 12. **Every mutation is authenticated.** No state-changing entry point trusts its
     caller without `require_auth()`. `finalize_settlement` is permissionless by
     design: it can only release the exact split already recorded on chain.
@@ -162,16 +164,19 @@ receives gross earned amount minus the fee, and the consumer receives
 `locked_deposit - gross earned amount`. Thus rounding always favors the
 provider/consumer side rather than increasing the fee, and the unused consumer
 refund is never reduced by the fee. The amount is computed with checked,
-overflow-safe quotient/remainder arithmetic. The fee rate and recipient in
-effect when settlement executes apply to that lease, including leases created
-before the latest configuration change; each change is observable through
-`protocol_fee_set` and the rate cannot exceed the hard cap.
+overflow-safe quotient/remainder arithmetic. The fee rate and recipient are read
+and locked when `settle_lease` proposes the split, so they apply even if the
+configuration changes before the challenge window closes; each change is
+observable through `protocol_fee_set` and the rate cannot exceed the hard cap.
 
 Revoked leases pay **no** protocol fee: the provider earned nothing through
-settlement, and the consumer's escape hatch returns the entire deposit. For a
-settlement, `provider_payment + protocol_fee + consumer_refund` must equal the
-recorded deposit. For revocation, `consumer_refund` equals that full deposit.
-Settlement events report provider payment, fee, and refund separately.
+settlement, and the consumer's escape hatch returns the entire deposit. An upheld
+challenge likewise returns the full deposit, including any fee withheld by the
+proposal. For a finalized settlement,
+`provider_payment + protocol_fee + consumer_refund` must equal the recorded
+deposit. For revocation or an upheld challenge, `consumer_refund` equals that
+full deposit. The `lease_settled` event reports provider payment, fee, and
+refund separately.
 
 ## Threats considered
 

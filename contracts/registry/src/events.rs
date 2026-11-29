@@ -8,7 +8,9 @@
 //! Example topics for a settlement:
 //!
 //! ```text
-//! ("lease_settled", lease_id)  ->  { schema_version, provider, verified_calls, payout, refund }
+//! ("lease_settled", lease_id)  ->  {
+//!     schema_version, provider, verified_calls, payout, protocol_fee, refund
+//! }
 //! ```
 //!
 //! Events never carry secret material: `endpoint_hash` is already a commitment.
@@ -78,6 +80,8 @@ pub struct EscrowTokenSet {
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtocolFeeSet {
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
     /// Admin that authorized the change.
     pub admin: Address,
     /// Fee in basis points (10,000 basis points = 100%).

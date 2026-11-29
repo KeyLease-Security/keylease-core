@@ -114,4 +114,12 @@ pub enum Error {
     /// service registrations and lease creations are refused; settlements and
     /// consumer revocations remain available.
     ContractPaused = 44,
+    /// A token transfer did not debit and credit the requested amount exactly.
+    InvalidTokenBehavior = 45,
+    /// The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`.
+    FeeTooHigh = 46,
+    /// A non-zero protocol fee requires a configured recipient.
+    FeeRecipientNotSet = 47,
+    /// The registry itself cannot receive protocol fees.
+    InvalidFeeRecipient = 48,
 }

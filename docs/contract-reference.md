@@ -60,9 +60,9 @@ Testnet service.
 
 ### Custom SEP-41 tokens
 
-Any SEP-41 token can be configured with `set_token`. Its `decimals()` sets the
-scale, and the registry never reads it: the same integer `rate_per_call` means a
-different human price per token.
+Any SEP-41 token with exact transfer semantics can be configured with
+`set_token`. Its `decimals()` sets the scale, and the registry never reads it:
+the same integer `rate_per_call` means a different human price per token.
 
 | Token decimals | `rate_per_call = 1,000,000` means |
 | --- | --- |
@@ -85,8 +85,9 @@ therefore part of the deployment's pricing decision, not just its plumbing.
 
 ## Constants
 
-Nine values decide how much money a lease may lock, how much a service may
-charge per call, for how long, how long the ledger is paid to remember it, and
+Eleven values decide how much money a lease may lock, how much a service may
+charge per call, how much of the provider's earnings the protocol may withhold,
+for how long, how long the ledger is paid to remember it, and
 what revision of the event payload an indexer is decoding. They live in three source files: the amount and timing
 bounds in `contracts/registry/src/lib.rs`, the storage lifetime policy in
 `contracts/registry/src/storage.rs`, and the payload version in
@@ -98,6 +99,8 @@ the source stays authoritative.
 | `MAX_LEASE_DURATION_SECS` | `2_592_000` | seconds of lease term (= 30 days) | `lib.rs` | **caller input**: `create_lease.duration_secs` |
 | `MAX_LEASE_DEPOSIT` | `1_000_000_000_000` | escrow-token base units (= 100,000 of a 7-decimal token) | `lib.rs` | **caller input**: the `rate_per_call × requested_calls` product |
 | `MAX_RATE_PER_CALL` | `1_000_000_000_000` | escrow-token base units per call | `lib.rs` | **caller input**: `register_service.rate_per_call` |
+| `MAX_PROTOCOL_FEE_BPS` | `1_000` | basis points (= 10%) | `lib.rs` | **admin input**: `set_protocol_fee.fee_bps` |
+| `BASIS_POINTS_DENOMINATOR` | `10_000` | basis points (= 100%) | `lib.rs` | nothing directly: the fee-rate denominator |
 | `SETTLE_GRACE_PERIOD_SECS` | `86_400` | seconds after expiry (= 24 hours) | `lib.rs` | **who may act**: provider-only settlement window, then consumer revoke |
 | `LEDGER_CLOSE_SECS` | `5` | seconds per ledger | `storage.rs` | nothing directly: a conversion factor |
 | `LEDGER_BUMP_THRESHOLD` | `17_280` | ledgers remaining (≈ 1 day) | `storage.rs` | **storage only**: when an entry is worth extending |
@@ -105,19 +108,23 @@ the source stays authoritative.
 | `MAX_ENTRY_TTL_LEDGERS` | `1_555_200` | ledgers (≈ 90 days) | `storage.rs` | **storage only**: the ceiling on any single extension, whatever `expires_at` says |
 | `EVENT_SCHEMA_VERSION` | `1` | payload revision (not a release) | `events.rs` | **indexers decode by it**: the first key of every event payload |
 
-**Which of these bound user input?** Exactly three, and they bound different
-things. `MAX_LEASE_DURATION_SECS` is compared against a number the caller types;
-`MAX_RATE_PER_CALL` against the single per-call price a provider publishes; and
-`MAX_LEASE_DEPOSIT` against a number two of the caller's arguments produce
-together. Each earns its own code, `DurationTooLong` (16), `RateTooHigh` (37) and
-`DepositTooLarge` (17), and 17 is deliberately not 15: `Overflow` means the
-product does not fit `i128`, `DepositTooLarge` means it fits and is still more
-than one lease is allowed to lock. Because the rate bound and the deposit cap are
-the same number, an `i128`-overflowing rate can no longer be listed at all.
+**Which of these bound input?** Exactly four, and they bound different things.
+Three bound caller input: `MAX_LEASE_DURATION_SECS` is compared against a number
+the caller types; `MAX_RATE_PER_CALL` against the single per-call price a
+provider publishes; and `MAX_LEASE_DEPOSIT` against a number two of the caller's
+arguments produce together. Each earns its own code, `DurationTooLong` (16),
+`RateTooHigh` (37) and `DepositTooLarge` (17), and 17 is deliberately not 15:
+`Overflow` means the product does not fit `i128`, `DepositTooLarge` means it fits
+and is still more than one lease is allowed to lock. Because the rate bound and
+the deposit cap are the same number, an `i128`-overflowing rate can no longer be
+listed at all. The fourth, `MAX_PROTOCOL_FEE_BPS`, bounds admin input and earns
+`FeeTooHigh` (46).
 `SETTLE_GRACE_PERIOD_SECS` is never supplied — it is added to `expires_at`, which
 the contract computes itself, so it changes *when* an action becomes legal rather
 than *what* a caller may pass (`RevokeWindowNotElapsed`, 10 is a consequence of
-the ledger clock, not of an argument). The four storage constants — the three
+the ledger clock, not of an argument). `BASIS_POINTS_DENOMINATOR` is the constant
+the fee cap is expressed against; together they cap what one fee configuration
+can withhold. The four storage constants — the three
 `LEDGER_*` values plus `MAX_ENTRY_TTL_LEDGERS` — appear in no signature, no event
 and no error: they only decide how much Soroban rent the contract pays, which is
 why changing them is a storage decision, not an interface decision.
@@ -409,6 +416,33 @@ Point the registry at the SEP-41 token used for every deposit and payout.
   event — so a repeated call cannot be mistaken for a migration. Auth and the
   stored-admin check still run first, so an unauthorized caller receives
   `Unauthorized` either way.
+
+### `set_protocol_fee`
+
+```rust
+pub fn set_protocol_fee(
+    env: Env,
+    admin: Address,
+    fee_bps: u32,
+    fee_recipient: Option<Address>,
+) -> Result<(), Error>
+```
+
+Configure the protocol fee charged on provider earnings, and its recipient.
+
+- **Caller / auth:** `admin`, and `admin` must match the stored admin.
+- **Preconditions:** `fee_bps ≤ MAX_PROTOCOL_FEE_BPS` (1,000 bps = 10%). A
+  non-zero fee requires `fee_recipient`; the recipient cannot be the registry
+  itself.
+- **State:** sets `ProtocolFeeBps` and `FeeRecipient`; extends instance TTL.
+- **Events:** `protocol_fee_set { schema_version, admin, fee_bps, fee_recipient }`.
+- **Errors:** `NotInitialized`, `Unauthorized`, `FeeTooHigh`,
+  `FeeRecipientNotSet`, `InvalidFeeRecipient`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
+- **Notes:** a zero fee may clear the recipient. The configuration is read and
+  locked when `settle_lease` proposes a split, so changing it later does not
+  alter a settlement already inside its challenge window. The fee is never
+  charged on a revoked lease or on the unused consumer refund.
 
 ### `propose_upgrade`
 
@@ -863,19 +897,23 @@ Propose a settlement and open the consumer challenge window. No funds move yet.
   allocated_calls`, the caller owns the service, and the lease has expired **or**
   `verified_calls == allocated_calls`.
 - **Effects:** persists `used_calls` and `settled = true`, then writes a
-  `Settlement(lease_id)` entry with `state = Pending`,
-  `payout = verified_calls × rate_per_call`, `refund = locked_deposit − payout`
-  and `challengeable_until = now + CHALLENGE_WINDOW_SECS`. No token transfer
-  happens.
+  `Settlement(lease_id)` entry with `state = Pending`, a gross earned amount of
+  `verified_calls × rate_per_call`, `payout = gross − protocol_fee`,
+  `refund = locked_deposit − gross` and
+  `challengeable_until = now + CHALLENGE_WINDOW_SECS`. The fee rate and
+  recipient are read here and locked into a `SettlementFee(lease_id)` entry. No
+  token transfer happens.
 - **Events:** `lease_settlement_proposed { lease_id, provider, verified_calls,
   payout, refund, challengeable_until }`.
 - **Errors:** `LeaseNotFound`, `LeaseAlreadySettled`, `InvalidCalls`,
-  `Unauthorized`, `LeaseNotSettleable`, `Overflow`.
+  `Unauthorized`, `LeaseNotSettleable`, `Overflow`, `FeeTooHigh`,
+  `FeeRecipientNotSet`.
 - **Notes:** the lease can no longer be settled again or revoked once a proposal
   exists. The payout stays locked until the challenge window closes and
   `finalize_settlement` (or `resolve_challenge`) releases it. Settling with
-  `verified_calls = 0` proposes a full consumer refund. The service's cumulative
-  totals are written only when funds actually leave escrow, so a challenged or
+  `verified_calls = 0` proposes a full consumer refund. The fee never reduces
+  that refund, and a revoked lease pays no fee. The service's cumulative totals
+  are written only when funds actually leave escrow, so a challenged or
   still-pending proposal never inflates reported revenue.
 
 ### `finalize_settlement`
@@ -891,14 +929,19 @@ Release a pending proposal once its challenge window has closed.
 - **Preconditions:** a settlement exists, `state == Pending`, and
   `now ≥ challengeable_until`.
 - **Effects:** persists `state = Finalized`, then calls
-  `transfer(contract → provider, payout)` and
-  `transfer(contract → consumer, refund)` (zero-value transfers are skipped).
-- **Events:** `lease_settled { lease_id, provider, verified_calls, payout, refund }`.
+  `transfer(contract → provider, payout)`, `transfer(contract → fee recipient,
+  locked fee)` and `transfer(contract → consumer, refund)` (zero-value transfers
+  are skipped). Each transfer is checked for an exact balance delta.
+- **Events:** `lease_settled { lease_id, provider, verified_calls, payout,
+  protocol_fee, refund }`.
 - **Errors:** `SettlementNotFound`, `SettlementFinalized`,
-  `SettlementChallenged`, `ChallengeWindowStillOpen`, `TokenNotSet`.
+  `SettlementChallenged`, `ChallengeWindowStillOpen`, `TokenNotSet`,
+  `InvalidTokenBehavior`, `FeeRecipientNotSet`, `Overflow`.
 - **Notes:** `lease_settled` is emitted only when funds actually move. The
   finalized split is added to the service's `ServiceStats` before the transfers,
-  so an overflow in the running totals aborts before any funds move.
+  so an overflow in the running totals aborts before any funds move. A token that
+  does not debit and credit the exact amount makes the whole call revert with
+  `InvalidTokenBehavior`.
 
 ### `challenge_settlement`
 
@@ -960,18 +1003,19 @@ Decide an active challenge. Admin only.
 - **Caller / auth:** the stored `admin` must authorize.
 - **Preconditions:** a settlement exists and `state == Challenged`.
 - **Effects:** persists `state = Finalized`, then pays the outcome:
-  - `upheld = true` — `payout = 0`, `refund = locked_deposit` (full consumer
-    refund),
-  - `upheld = false` — the proposal's payout and refund stand.
+  - `upheld = true` — `payout = 0`, `refund = locked_deposit` (the proposal's
+    payout, refund and withheld fee all return to the consumer),
+  - `upheld = false` — the proposal's payout, refund and locked fee stand.
 - **Events:** `lease_challenge_resolved { lease_id, admin, upheld }` followed by
-  `lease_settled { lease_id, provider, verified_calls, payout, refund }`.
+  `lease_settled { lease_id, provider, verified_calls, payout, protocol_fee,
+  refund }`.
 - **Errors:** `SettlementNotFound`, `SettlementFinalized`,
   `NoActiveChallenge`, `NotInitialized`, `Unauthorized`, `TokenNotSet`,
-  `Overflow`.
+  `Overflow`, `InvalidTokenBehavior`, `FeeRecipientNotSet`.
 - **Notes:** resolution may happen before or after the window closes. The admin
   can only choose between the proposal and a full refund; it cannot redirect
-  funds elsewhere. An upheld challenge pays no revenue, so nothing is added to
-  `ServiceStats`.
+  funds elsewhere. An upheld challenge pays no revenue and no fee, so nothing is
+  added to `ServiceStats`.
 
 ### `revoke_expired_lease`
 
@@ -1131,6 +1175,7 @@ performed one could not be used to price a read.
 | `get_admin` | `(env) -> Result<Address, Error>` | stored admin, else `NotInitialized` |
 | `get_pending_admin` | `(env) -> Option<PendingAdminTransfer>` | pending hand-over, including an expired one, else `None` |
 | `get_token` | `(env) -> Result<Address, Error>` | escrow token, else `TokenNotSet` |
+| `get_protocol_fee` | `(env) -> (u32, Option<Address>)` | configured fee in basis points and its recipient; absent configuration reads `(0, None)` |
 | `get_pending_upgrade` | `(env) -> Option<PendingUpgrade>` | queued hash and execution ledger, if any |
 | `version` | `(env) -> String` | version embedded by `contractmeta!` |
 | `schema_version` | `(env) -> Result<u32, Error>` | storage schema of the stored data (`0` = pre-versioning), else `NotInitialized` |
@@ -1205,6 +1250,7 @@ because topics are positional and indexers filter on them.
 | --- | --- | --- |
 | `registry_initialized` | — | `schema_version`, `admin` |
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
+| `protocol_fee_set` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
 | `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
@@ -1218,7 +1264,7 @@ because topics are positional and indexers filter on them.
 | `lease_cancellation_withdrawn` | `lease_id` | `schema_version`, `consumer` |
 | `lease_cancelled` | `lease_id` | `schema_version`, `provider`, `consumer`, `verified_calls`, `payout`, `refund` |
 | `lease_delegated` | `lease_id` | `schema_version`, `delegate`, `consumer` |
-| `lease_settled` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund` |
+| `lease_settled` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund` |
 | `lease_revoked` | `lease_id` | `schema_version`, `consumer`, `refund` |
 | `contract_upgraded` | — | `schema_version`, `admin`, `new_wasm_hash` |
 | `schema_migrated` | — | `schema_version`, `admin`, `from_version`, `to_version` |
@@ -1360,20 +1406,33 @@ pub enum DataKey {
     CancelRequest(u64),        // persistent: pending early-cancellation request
     SchemaVersion,             // instance, u32: see SCHEMA_VERSION
     PendingAdmin,              // instance: proposed admin hand-over
+    Paused,                    // instance: emergency pause flag
+    ProtocolFeeBps,            // instance: u32 fee in basis points
+    FeeRecipient,              // instance: optional fee recipient
+    SettlementFee(u64),        // persistent: fee locked into a proposal
 }
 ```
 
-TTL policy for the two appended keys: neither is user-controlled, and each stays
-readable at least as long as the entity it describes. Only writes extend them —
-reads never do, in line with `get_service` and `get_lease`. `ServiceStats(id)`
-is bumped with the same `LEDGER_BUMP_THRESHOLD` / `LEDGER_BUMP_EXTEND` policy as
-`Service(id)` and is rewritten (and re-extended) on every settlement; an entry
-that sees no settlement for that horizon ages out and reads back as
-`ServiceStats::zero()`.
+TTL policy for appended keys: none is user-controlled, and each stays
+readable at least as long as the entity it describes. Writes extend them;
+`get_service` and `get_lease` never do. The settlement pair is the exception:
+`get_settlement` extends `Settlement(id)` and, when present,
+`SettlementFee(id)`, and `finalize_settlement` / `resolve_challenge` extend the
+locked fee through `get_settlement_fee`, so a pending proposal and its fee age
+out together. `ServiceStats(id)` is bumped with the same
+`LEDGER_BUMP_THRESHOLD` / `LEDGER_BUMP_EXTEND` policy as `Service(id)` and is
+rewritten (and re-extended) on every settlement; an entry that sees no
+settlement for that horizon ages out and reads back as `ServiceStats::zero()`.
 `LeaseRevoked(id)` is written when the lease closes and given the same horizon
 the lease entry itself receives in that transaction, so any ledger view that can
 still read a lease can read its revocation marker — and `lease_status` never
 pays rent to keep either one alive.
+`SettlementFee(id)` follows the same policy as `Settlement(id)`: it is written
+and extended when the split is proposed, and a read of the proposal extends both
+entries, so it stays readable for at least as long as the proposal it belongs
+to. The three instance keys (`Paused`, `ProtocolFeeBps`, `FeeRecipient`) are
+small, admin-controlled, and ride on the instance entry that every admin and
+settlement path extends.
 
 `#[contracttype]` enums encode as a `SCV_VEC` whose first element is an
 `SCV_SYMBOL` variant name — so `DataKey::Lease(7)` is the wire key
@@ -1413,7 +1472,7 @@ else — one migrated in by an upgrade, or created after a future raise of
 
 | Key | Class | Holds | Extended by | TTL policy | If it is never extended |
 | --- | --- | --- | --- | --- | --- |
-| `Admin` | Instance | `Address` of the protocol admin | `init`, `set_token` (only when the token actually changes; a repeat call is a no-op), `register_service`, `create_lease` — each via `extend_instance_ttl` | extend to 30 days, clamped, when less than 1 day is left | The whole contract instance entry is evicted: the id stops resolving, and admin, token and both counters are gone with it. |
+| `Admin` | Instance | `Address` of the protocol admin | `init`, `set_token` (only when the token actually changes; a repeat call is a no-op), `set_protocol_fee`, `register_service`, `create_lease` — each via `extend_instance_ttl` | extend to 30 days, clamped, when less than 1 day is left | The whole contract instance entry is evicted: the id stops resolving, and admin, token, fee configuration and both counters are gone with it. |
 | `Token` | Instance | SEP-41 escrow token `Address` | as `Admin` | as `Admin` | as `Admin`. Reads answer `TokenNotSet`, writes answer `NotInitialized` long before eviction, so a missing value is a bug report, not a normal state. |
 | `ServiceCount` | Instance | `u64`, next service id | as `Admin` | as `Admin` | as `Admin`. It resets to `0` on a fresh instance, which is why id monotonicity is only guaranteed within one live instance. |
 | `LeaseCount` | Instance | `u64`, next lease id | as `Admin` | as `Admin` | as `ServiceCount`. |
@@ -1539,6 +1598,10 @@ recording it there fails `cargo test`. Add a new code by appending it to
 | 42 | `InvalidAdmin` | `propose_admin` named the current admin |
 | 43 | `InvalidEndpointHash` | `endpoint_hash` is all zeroes and commits to nothing |
 | 44 | `ContractPaused` | new commitments refused while admin emergency pause is active |
+| 45 | `InvalidTokenBehavior` | token transfer did not debit and credit the exact amount |
+| 46 | `FeeTooHigh` | configured protocol fee above `MAX_PROTOCOL_FEE_BPS` |
+| 47 | `FeeRecipientNotSet` | a non-zero protocol fee has no recipient |
+| 48 | `InvalidFeeRecipient` | protocol fee recipient is the registry itself |
 
 ## Invoking with the Stellar CLI
 
