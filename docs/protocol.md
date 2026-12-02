@@ -367,18 +367,34 @@ required_deposit = rate_per_call × requested_calls
 The registry transfers `500_000_000` from the consumer into escrow and sets
 `expires_at = now + 3600`.
 
+The admin-configured protocol fee defaults to zero. If configured, it is
+calculated only on the amount earned for verified calls, not on the unused
+consumer refund. It is floored down to whole base units at a maximum of 1,000
+bps (10%). The fee rate and recipient are read and locked when `settle_lease`
+proposes the split, so a later configuration change cannot alter a settlement
+already inside its challenge window. For 320 calls at a 1,000-bps fee:
+
+```text
+gross earned = 320_000_000
+fee          =  32_000_000
+provider     = 288_000_000
+refund       = 180_000_000
+```
+
 **2a. `settle_lease` after 1 hour with 320 calls consumed**
 
 ```text
-payout = 1_000_000 × 320 = 320_000_000   (32 XLM to the provider)
-refund = 500_000_000 − 320_000_000
-       = 180_000_000                     (18 XLM back to the consumer)
+gross earned = 1_000_000 × 320 = 320_000_000
+payout       = 320_000_000 − 32_000_000 = 288_000_000   (28.8 XLM to the provider)
+fee          =                          32_000_000     (3.2 XLM to the fee recipient)
+refund       = 500_000_000 − 320_000_000 = 180_000_000  (18 XLM back to the consumer)
 ```
 
 Those amounts stay in escrow for the 24-hour challenge window. If the consumer
-does not dispute them, `finalize_settlement` releases 32 XLM to the provider and
-18 XLM to the consumer. If the admin upholds a challenge, the provider receives
-0 and the consumer receives the full 50 XLM.
+does not dispute them, `finalize_settlement` releases 28.8 XLM to the provider,
+3.2 XLM to the fee recipient and 18 XLM to the consumer. If the admin upholds a
+challenge, the provider and fee recipient receive 0 and the consumer receives the
+full 50 XLM, including the withheld fee.
 
 **2b. Provider goes dark; consumer calls `revoke_expired_lease` after 24h**
 

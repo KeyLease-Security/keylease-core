@@ -67,7 +67,7 @@ flowchart LR
     REG -- "transfer into escrow" --> TOK
     P -- "publish rate + endpoint_hash" --> REG
     S -- "claim used_calls × rate" --> REG
-    REG -- "payout + refund" --> TOK
+    REG -- "provider payout + protocol fee + refund" --> TOK
     R -- "full refund after 24h" --> REG
     REG -. "lease_created / settlement_proposed / challenged / lease_settled" .-> EV
     EV -. "index + verify" .-> I
@@ -106,6 +106,7 @@ keylease-core/
 | --- | --- | --- |
 | `init(admin)` | `admin` | One-time initialization; appoints the protocol admin. Emits `registry_initialized`. |
 | `set_token(admin, token)` | `admin` | Configure the SEP-41 escrow token (native SAC or custom). Emits `escrow_token_set`. |
+| `set_protocol_fee(admin, fee_bps, fee_recipient)` | `admin` | Configure the protocol fee (at most `MAX_PROTOCOL_FEE_BPS`, 1,000 bps = 10%) and its recipient. Emits `protocol_fee_set`. |
 | `propose_upgrade(admin, new_wasm_hash)` | `admin` | Queue a Wasm behind the 24h delay. Emits `upgrade_proposed`. |
 | `cancel_upgrade(admin)` | `admin` | Drop a pending proposal. Emits `upgrade_cancelled`. |
 | `execute_upgrade(admin)` | `admin` | Install the proposed Wasm after the delay. Emits `contract_upgraded`. The upgrade calls work even while the registry is stopped by a schema mismatch, so an upgrade can always be rolled back. |
@@ -119,7 +120,7 @@ keylease-core/
 | `create_lease(consumer, service_id, requested_calls, duration_secs) -> u64` | `consumer` | Lock `rate × calls` and mint a lease. Emits `lease_created`. |
 | `transfer_lease(consumer, lease_id, new_consumer)` | `consumer` | Assign an unsettled lease, moving access and the refund path. Emits `lease_transferred`. |
 | `quote_lease(service_id, requested_calls, duration_secs) -> LeaseQuote` | — | Read-only deposit and expiry `create_lease` would produce, with the same validation. |
-| `settle_lease(provider, lease_id, verified_calls)` | `provider` | Propose the payout/refund split and open the 24h challenge window. Emits `lease_settlement_proposed`. |
+| `settle_lease(provider, lease_id, verified_calls)` | `provider` | Propose the split: gross earned minus the locked protocol fee to the provider, the rest of the deposit back to the consumer. Opens the 24h challenge window. Emits `lease_settlement_proposed`. |
 | `finalize_settlement(lease_id)` | anyone | Release the proposed split once the challenge window closes. Emits `lease_settled`. |
 | `challenge_settlement(consumer, lease_id, evidence_hash)` / `cancel_challenge(consumer, lease_id)` | `consumer` | Dispute or withdraw a dispute of the reported call count. |
 | `resolve_challenge(admin, lease_id, upheld)` | `admin` | Uphold (full consumer refund) or reject the challenge. |
@@ -128,7 +129,7 @@ keylease-core/
 | `revoke_expired_lease(consumer, lease_id)` | `consumer` | Reclaim the full deposit 24h after expiry. Emits `lease_revoked`. |
 | `bump_service(service_id)` | — | Extend a service entry's TTL to its standard horizon. Permissionless; the caller pays the rent. |
 | `bump_lease(lease_id)` | — | Extend a live lease entry using the lease TTL policy. Permissionless; rejects a settled lease. |
-| `get_admin()`, `get_pending_admin()`, `get_token()`, `get_service(id)`, `get_lease(id)`, `version()` | — | Read-only views. Never extend a TTL. |
+| `get_admin()`, `get_pending_admin()`, `get_token()`, `get_protocol_fee()`, `get_service(id)`, `get_lease(id)`, `version()` | — | Read-only views. Never extend a TTL. |
 | `services_for_provider(provider, after, limit) -> ProviderServicePage` | — | One bounded page of a provider's service ids; page with `next` until `done`. Never extends a TTL. |
 | `lease_status(id)`, `remaining_calls(id)`, `locked_balance(id)` | — | Derived lifecycle queries. Never extend a TTL. |
 | `service_stats(service_id)` | — | Cumulative settled leases, calls and payout for one service. Never extend a TTL. |
@@ -151,6 +152,7 @@ consumer of the stream should branch on it.
 | --- | --- | --- |
 | `registry_initialized` | — | `schema_version`, `admin` |
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
+| `protocol_fee_set` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
 | `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
@@ -164,7 +166,7 @@ consumer of the stream should branch on it.
 | `lease_cancellation_rejected` | `lease_id` | `schema_version`, `provider` |
 | `lease_cancellation_withdrawn` | `lease_id` | `schema_version`, `consumer` |
 | `lease_cancelled` | `lease_id` | `schema_version`, `provider`, `consumer`, `verified_calls`, `payout`, `refund` |
-| `lease_settled` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund` |
+| `lease_settled` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund` |
 | `lease_revoked` | `lease_id` | `schema_version`, `consumer`, `refund` |
 | `contract_upgraded` | — | `schema_version`, `admin`, `new_wasm_hash` |
 | `schema_migrated` | — | `schema_version`, `admin`, `from_version`, `to_version` |
@@ -364,17 +366,26 @@ invariants:
 9. **Revocation is not settlement.** A reclaimed lease reports
    `LeaseStatus::Revoked`, keeps `used_calls == 0`, and never enters
    `service_stats`, so refund and revenue stay distinguishable to any reader.
-10. **Bounded admin.** The admin can configure the token, upgrade the Wasm and
-   hand the role over with a two-step `propose_admin` / `accept_admin`. It
-   cannot move escrowed funds.
+10. **Bounded admin.** The admin can configure the token and the capped protocol
+   fee, upgrade the Wasm and hand the role over with a two-step `propose_admin` /
+   `accept_admin`. It cannot move escrowed funds.
 
 ### Trusting the escrow token
 
-The registry uses the standard SEP-41 `transfer` interface, so it works with the
-native Stellar Asset Contract or a custom token. The token is set by the admin
-via `set_token`. Because the token boundary is a cross-contract call, the money
-paths follow checks-effects-interactions and have an adversarial test against a
-re-entrant token.
+The registry uses the standard SEP-41 `transfer` and `balance` interfaces, so it
+works with the native Stellar Asset Contract or a custom SEP-41 token that has
+truthful, stable balances and exact transfer semantics. Each deposit, payout
+and refund is checked against sender and recipient balance deltas. A non-exact
+transfer fails with `InvalidTokenBehavior` and rolls the transaction back;
+fee-on-transfer and rebasing tokens are not supported. The token is set by the
+admin via `set_token`, but its behavior is checked on every transfer rather
+than assumed safe from its address alone. Because the token boundary is a
+cross-contract call, the money paths follow checks-effects-interactions and
+have adversarial tests against fee-on-transfer and re-entrant tokens.
+
+The admin may set a protocol fee up to 1,000 basis points (10%). It is charged
+only on the amount earned for verified calls; the unused consumer refund is
+protected, and a revoked lease returns its full deposit without a fee.
 
 > `contracts/mock_token` is a **test/sandbox-only** token with an unlimited mint.
 > It must never be deployed to a network holding real value. The test suite
@@ -450,6 +461,8 @@ The 171 tests in `contracts/registry/src/test.rs` cover:
 - the explicit `bump_service` / `bump_lease` maintenance calls and the lease TTL
   policy behind them,
 - the full lifecycle escrowed with the **native Stellar Asset Contract**,
+- a **fee-on-transfer token** rejected on deposits and payouts,
+- protocol-fee limits, rounding, configuration, refunds and revoked leases,
 - a **re-entrant token** attempting a second settlement,
 - status transitions and derived views,
 - the stored `LeaseStatus` and `Error` discriminants, so nothing existing can be

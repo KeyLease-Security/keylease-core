@@ -110,15 +110,15 @@ pub use crate::events::{
     EmergencyPaused, EmergencyUnpaused, EscrowTokenSet, LeaseCancellationRejected,
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
-    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, RegistryInitialized,
-    SchemaMigrated, ServiceAttestorSet, ServiceRateUpdated, ServiceRegistered,
+    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
+    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceRateUpdated, ServiceRegistered,
     ServiceStatusChanged, UpgradeCancelled, UpgradeProposed, EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
     CancelRequest, Lease, LeasePage, LeaseQuote, LeaseStatus, PendingAdminTransfer, PendingUpgrade,
-    ProviderServicePage, Service, ServicePage, ServiceStats, Settlement, SettlementState,
-    UsageAttestation,
+    ProviderServicePage, Service, ServicePage, ServiceStats, Settlement, SettlementFee,
+    SettlementState, UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -163,6 +163,12 @@ pub const CHALLENGE_WINDOW_SECS: u64 = 24 * 60 * 60;
 /// 552,960 ledgers, against `storage::MAX_ENTRY_TTL_LEDGERS` (1,555,200) and
 /// the network's own `maxEntryTtl` (6,312,000 ledgers on Pubnet and Testnet).
 pub const MAX_LEASE_DURATION_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Denominator for protocol fee rates expressed in basis points.
+pub const BASIS_POINTS_DENOMINATOR: u32 = 10_000;
+
+/// Maximum protocol fee: 1,000 basis points (10%).
+pub const MAX_PROTOCOL_FEE_BPS: u32 = 1_000;
 
 /// Largest deposit a single lease may escrow, in the escrow token's base unit.
 ///
@@ -372,6 +378,51 @@ impl KeyLeaseRegistry {
             schema_version: EVENT_SCHEMA_VERSION,
             admin: admin.clone(),
             token: token.clone(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Configure the protocol fee and its recipient. Admin only.
+    ///
+    /// `fee_bps` is in basis points (10,000 = 100%) and cannot exceed
+    /// [`MAX_PROTOCOL_FEE_BPS`]. A zero fee may have no recipient; a positive
+    /// fee requires one. The registry itself cannot be the recipient.
+    ///
+    /// The configuration is read when a settlement is proposed, so it applies
+    /// to leases created before the change but never retroactively to a
+    /// settlement already waiting out its challenge window.
+    pub fn set_protocol_fee(
+        env: Env,
+        admin: Address,
+        fee_bps: u32,
+        fee_recipient: Option<Address>,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+
+        if fee_bps > MAX_PROTOCOL_FEE_BPS {
+            return Err(Error::FeeTooHigh);
+        }
+        if fee_bps > 0 && fee_recipient.is_none() {
+            return Err(Error::FeeRecipientNotSet);
+        }
+        if fee_recipient
+            .as_ref()
+            .is_some_and(|recipient| recipient == &env.current_contract_address())
+        {
+            return Err(Error::InvalidFeeRecipient);
+        }
+
+        storage::set_protocol_fee_bps(&env, fee_bps);
+        storage::set_fee_recipient(&env, fee_recipient.clone());
+        storage::extend_instance_ttl(&env);
+        ProtocolFeeSet {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            fee_bps,
+            fee_recipient,
         }
         .publish(&env);
         Ok(())
@@ -845,9 +896,10 @@ impl KeyLeaseRegistry {
 
     /// Lock a deposit and mint a time-bound lease.
     ///
-    /// Transfers `rate_per_call * requested_calls` of the escrow token from
-    /// `consumer` into the registry, and records a lease that expires at
-    /// `ledger.timestamp() + duration_secs`. Requires `consumer` auth.
+    /// Transfers exactly `rate_per_call * requested_calls` of the escrow token
+    /// from `consumer` into the registry, and records a lease that expires at
+    /// `ledger.timestamp() + duration_secs`. Tokens with non-exact transfer
+    /// semantics are rejected. Requires `consumer` auth.
     ///
     /// `duration_secs` must be in `1..=MAX_LEASE_DURATION_SECS`. The upper bound
     /// is a Soroban storage constraint: the lease's persistent entry is extended
@@ -1085,13 +1137,12 @@ impl KeyLeaseRegistry {
         storage::record_settlement(&env, lease.service_id, verified_calls, payout)?;
 
         let token_addr = storage::get_token(&env).ok_or(Error::TokenNotSet)?;
-        let client = token::Client::new(&env, &token_addr);
         let contract = env.current_contract_address();
         if payout > 0 {
-            client.transfer(&contract, &provider, &payout);
+            transfer_exact(&env, &token_addr, &contract, &provider, &payout)?;
         }
         if refund > 0 {
-            client.transfer(&contract, &lease.consumer, &refund);
+            transfer_exact(&env, &token_addr, &contract, &lease.consumer, &refund)?;
         }
 
         LeaseCancelled {
@@ -1161,8 +1212,15 @@ impl KeyLeaseRegistry {
     /// A lease may only be settled when it has **expired** or when
     /// `verified_calls == allocated_calls` (the consumer got everything it
     /// paid for, so there is no reason to wait). The proposal records
-    /// `verified_calls * rate_per_call` as the provider's payout and
-    /// `locked_deposit - payout` as the consumer's refund, but moves no funds.
+    /// `verified_calls * rate_per_call` as the gross amount earned, withholds
+    /// the configured protocol fee from it, and records the remainder as the
+    /// provider's payout plus `locked_deposit - gross earned` as the consumer's
+    /// refund. It moves no funds.
+    ///
+    /// The fee rate and recipient are read here and locked into the proposal, so
+    /// a later `set_protocol_fee` cannot change a split already under challenge.
+    /// The fee never reduces the unused consumer refund, and a revoked lease pays
+    /// no fee at all.
     ///
     /// The lease can no longer be settled again or revoked from this point. The
     /// payout stays locked in escrow for [`CHALLENGE_WINDOW_SECS`] (24 hours),
@@ -1244,14 +1302,27 @@ impl KeyLeaseRegistry {
             return Err(Error::LeaseNotSettleable);
         }
 
-        let payout = service
+        let earned = service
             .rate_per_call
             .checked_mul(verified_calls as i128)
             .ok_or(Error::Overflow)?;
         let refund = lease
             .locked_deposit
-            .checked_sub(payout)
+            .checked_sub(earned)
             .ok_or(Error::Overflow)?;
+        let fee_bps = storage::protocol_fee_bps(&env);
+        let protocol_fee = calculate_protocol_fee(earned, fee_bps)?;
+        let payout = earned.checked_sub(protocol_fee).ok_or(Error::Overflow)?;
+        // The recipient is resolved now, not at finalize, so the split a
+        // consumer is shown during the challenge window cannot change under it.
+        let settlement_fee = if protocol_fee > 0 {
+            Some(SettlementFee {
+                fee: protocol_fee,
+                recipient: storage::fee_recipient(&env).ok_or(Error::FeeRecipientNotSet)?,
+            })
+        } else {
+            None
+        };
         let challengeable_until = now
             .checked_add(CHALLENGE_WINDOW_SECS)
             .ok_or(Error::Overflow)?;
@@ -1281,6 +1352,9 @@ impl KeyLeaseRegistry {
                 challenged_at: 0,
             },
         );
+        if let Some(fee) = &settlement_fee {
+            storage::save_settlement_fee(&env, lease.lease_id, fee);
+        }
 
         LeaseSettlementProposed {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -1314,7 +1388,8 @@ impl KeyLeaseRegistry {
         }
 
         let (payout, refund) = (settlement.payout, settlement.refund);
-        pay_settlement(&env, &mut settlement, payout, refund)
+        let fee = storage::get_settlement_fee(&env, lease_id);
+        pay_settlement(&env, &mut settlement, payout, refund, fee.as_ref())
     }
 
     /// Dispute a proposed settlement with an evidence hash. Requires consumer
@@ -1422,16 +1497,22 @@ impl KeyLeaseRegistry {
             SettlementState::Challenged => {}
         }
 
-        let (payout, refund) = if upheld {
+        let stored_fee = storage::get_settlement_fee(&env, lease_id);
+        let (payout, refund, fee) = if upheld {
+            // A upheld challenge returns the whole deposit: the withheld fee
+            // belongs to the consumer in that case, not to the recipient.
+            let fee_amount = stored_fee.as_ref().map_or(0, |fee| fee.fee);
             (
                 0,
                 settlement
                     .payout
                     .checked_add(settlement.refund)
+                    .and_then(|total| total.checked_add(fee_amount))
                     .ok_or(Error::Overflow)?,
+                None,
             )
         } else {
-            (settlement.payout, settlement.refund)
+            (settlement.payout, settlement.refund, stored_fee.as_ref())
         };
 
         LeaseChallengeResolved {
@@ -1442,7 +1523,7 @@ impl KeyLeaseRegistry {
         }
         .publish(&env);
 
-        pay_settlement(&env, &mut settlement, payout, refund)
+        pay_settlement(&env, &mut settlement, payout, refund, fee)
     }
 
     /// Reclaim the full deposit for a lease the provider never settled.
@@ -1497,11 +1578,13 @@ impl KeyLeaseRegistry {
 
         if refund > 0 {
             let token_addr = storage::get_token(&env).ok_or(Error::TokenNotSet)?;
-            token::Client::new(&env, &token_addr).transfer(
+            transfer_exact(
+                &env,
+                &token_addr,
                 &env.current_contract_address(),
                 &consumer,
                 &refund,
-            );
+            )?;
         }
 
         LeaseRevoked {
@@ -1597,6 +1680,16 @@ impl KeyLeaseRegistry {
     /// Return the configured escrow token, or `TokenNotSet`.
     pub fn get_token(env: Env) -> Result<Address, Error> {
         storage::get_token(&env).ok_or(Error::TokenNotSet)
+    }
+
+    /// Return the configured protocol fee in basis points and its recipient.
+    ///
+    /// Older instances without fee configuration return `(0, None)`.
+    pub fn get_protocol_fee(env: Env) -> (u32, Option<Address>) {
+        (
+            storage::protocol_fee_bps(&env),
+            storage::fee_recipient(&env),
+        )
     }
 
     /// Pending upgrade waiting out its delay, if one has been proposed.
@@ -1863,8 +1956,10 @@ fn pay_settlement(
     settlement: &mut Settlement,
     payout: i128,
     refund: i128,
+    fee: Option<&SettlementFee>,
 ) -> Result<(), Error> {
     let token_addr = storage::get_token(env).ok_or(Error::TokenNotSet)?;
+    let protocol_fee = fee.map_or(0, |fee| fee.fee);
 
     // Revenue is counted once funds actually leave escrow, not when the
     // proposal is made: a challenged settlement can still be overturned.
@@ -1880,13 +1975,17 @@ fn pay_settlement(
     settlement.state = SettlementState::Finalized;
     storage::save_settlement(env, settlement);
 
-    let client = token::Client::new(env, &token_addr);
     let contract = env.current_contract_address();
     if payout > 0 {
-        client.transfer(&contract, &settlement.provider, &payout);
+        transfer_exact(env, &token_addr, &contract, &settlement.provider, &payout)?;
+    }
+    if let Some(fee) = fee {
+        if fee.fee > 0 {
+            transfer_exact(env, &token_addr, &contract, &fee.recipient, &fee.fee)?;
+        }
     }
     if refund > 0 {
-        client.transfer(&contract, &settlement.consumer, &refund);
+        transfer_exact(env, &token_addr, &contract, &settlement.consumer, &refund)?;
     }
 
     LeaseSettled {
@@ -1895,6 +1994,7 @@ fn pay_settlement(
         provider: settlement.provider.clone(),
         verified_calls: settlement.verified_calls,
         payout,
+        protocol_fee,
         refund,
     }
     .publish(env);
@@ -1996,11 +2096,13 @@ fn mint_lease(
     // `get_service` above is a pure read, so an actively-leased service is
     // kept alive by the lease that consumes it.
     storage::extend_service_ttl(env, service_id);
-    token::Client::new(env, &token_addr).transfer(
+    transfer_exact(
+        env,
+        &token_addr,
         consumer,
-        env.current_contract_address(),
+        &env.current_contract_address(),
         &required_deposit,
-    );
+    )?;
 
     LeaseCreated {
         lease_id,
@@ -2064,4 +2166,64 @@ fn verify_attestation(
         .ed25519_verify(&attestor, &message, &attestation.signature);
 
     Ok(())
+}
+
+/// Move exactly `amount` according to both token balance views.
+///
+/// The registry refuses fee-on-transfer and rebasing behavior by measuring the
+/// sender and recipient balances before and after the transfer and requiring an
+/// exact debit and credit. A mismatch returns [`Error::InvalidTokenBehavior`],
+/// which rolls back the token call and every registry write in the transaction.
+fn transfer_exact(
+    env: &Env,
+    token_addr: &Address,
+    from: &Address,
+    to: &Address,
+    amount: &i128,
+) -> Result<(), Error> {
+    if *amount <= 0 || from == to {
+        return Err(Error::InvalidTokenBehavior);
+    }
+
+    let client = token::Client::new(env, token_addr);
+    let from_before = client.balance(from);
+    let to_before = client.balance(to);
+    client.transfer(from, to, amount);
+    let expected_from = from_before
+        .checked_sub(*amount)
+        .ok_or(Error::InvalidTokenBehavior)?;
+    let expected_to = to_before.checked_add(*amount).ok_or(Error::Overflow)?;
+
+    if client.balance(from) != expected_from || client.balance(to) != expected_to {
+        return Err(Error::InvalidTokenBehavior);
+    }
+    Ok(())
+}
+
+/// Calculate a basis-point fee with floor rounding and no overflowing
+/// intermediate product.
+///
+/// `earned` is split into its whole and fractional thousands of the denominator
+/// before multiplying by `fee_bps`, so a value near `i128::MAX` cannot overflow
+/// even at the 10% cap. Rounding down keeps the fee from exceeding the
+/// documented share and leaves the remainder with the provider.
+fn calculate_protocol_fee(earned: i128, fee_bps: u32) -> Result<i128, Error> {
+    if fee_bps > MAX_PROTOCOL_FEE_BPS {
+        return Err(Error::FeeTooHigh);
+    }
+    if earned < 0 {
+        return Err(Error::Overflow);
+    }
+
+    let denominator = BASIS_POINTS_DENOMINATOR as i128;
+    let fee_bps = fee_bps as i128;
+    let whole = (earned / denominator)
+        .checked_mul(fee_bps)
+        .ok_or(Error::Overflow)?;
+    let fractional = (earned % denominator)
+        .checked_mul(fee_bps)
+        .ok_or(Error::Overflow)?
+        .checked_div(denominator)
+        .ok_or(Error::Overflow)?;
+    whole.checked_add(fractional).ok_or(Error::Overflow)
 }
