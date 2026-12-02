@@ -280,6 +280,21 @@ pub struct Settlement {
     pub challenged_at: u64,
 }
 
+/// Protocol fee locked in when a settlement is proposed.
+///
+/// Stored under `DataKey::SettlementFee(lease_id)` rather than as a field on
+/// [`Settlement`] so the stored shape of `Settlement` is unchanged. The fee rate
+/// and recipient in effect when `settle_lease` proposes the split apply even if
+/// the admin changes them before the challenge window closes.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementFee {
+    /// Fee withheld from the gross amount earned for `verified_calls`.
+    pub fee: i128,
+    /// Address that receives `fee` when the settlement is finalized.
+    pub recipient: Address,
+}
+
 /// A consumer's request to end a lease early with the provider's consent.
 ///
 /// The request carries no refund amount: the provider approves it by reporting

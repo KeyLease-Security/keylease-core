@@ -61,10 +61,13 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
+/// The fee keys are additive in the same way: an absent `ProtocolFeeBps` is a
+/// zero fee, an absent `FeeRecipient` is no recipient, and an absent
+/// `SettlementFee` means the proposal carries no fee.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Version reported for an initialized registry that has no `SchemaVersion`
@@ -74,7 +77,7 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 use crate::errors::Error;
 use crate::types::{
     CancelRequest, Lease, LeasePage, PendingAdminTransfer, PendingUpgrade, ProviderServicePage,
-    Service, ServicePage, ServiceStats, Settlement,
+    Service, ServicePage, ServiceStats, Settlement, SettlementFee,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -177,6 +180,15 @@ pub enum DataKey {
     /// Emergency pause flag (instance storage). Appended so every existing
     /// `DataKey` keeps its encoding; an absent key means unpaused.
     Paused,
+    /// Protocol fee in basis points (instance storage). Appended; an absent key
+    /// means a zero fee.
+    ProtocolFeeBps,
+    /// Recipient of a non-zero protocol fee (instance storage). Appended; an
+    /// absent key means no recipient.
+    FeeRecipient,
+    /// Protocol fee locked in for a proposed settlement (persistent storage).
+    /// Appended; an absent key means the proposal carries no fee.
+    SettlementFee(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +286,40 @@ pub fn set_token(env: &Env, token: &Address) {
 
 pub fn get_token(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::Token)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol fee configuration
+// ---------------------------------------------------------------------------
+
+/// Store the protocol fee in basis points (instance storage).
+pub fn set_protocol_fee_bps(env: &Env, fee_bps: u32) {
+    env.storage()
+        .instance()
+        .set(&DataKey::ProtocolFeeBps, &fee_bps);
+}
+
+/// Configured protocol fee in basis points; an absent key means zero.
+pub fn protocol_fee_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::ProtocolFeeBps)
+        .unwrap_or(0)
+}
+
+/// Store the protocol fee recipient (instance storage).
+pub fn set_fee_recipient(env: &Env, fee_recipient: Option<Address>) {
+    env.storage()
+        .instance()
+        .set(&DataKey::FeeRecipient, &fee_recipient);
+}
+
+/// Configured protocol fee recipient; an absent key means no recipient.
+pub fn fee_recipient(env: &Env) -> Option<Address> {
+    env.storage()
+        .instance()
+        .get(&DataKey::FeeRecipient)
+        .unwrap_or(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -711,6 +757,32 @@ pub fn save_settlement(env: &Env, settlement: &Settlement) {
         .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
 }
 
+/// Lock the protocol fee for a proposed settlement.
+///
+/// Kept in its own persistent entry so [`Settlement`]'s stored shape does not
+/// change; the entry follows the same TTL policy as the settlement it belongs to.
+pub fn save_settlement_fee(env: &Env, lease_id: u64, fee: &SettlementFee) {
+    let key = DataKey::SettlementFee(lease_id);
+    env.storage().persistent().set(&key, fee);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+}
+
+/// Protocol fee locked in for `lease_id`, if the proposal carries one.
+///
+/// The read extends the entry alongside the settlement it is released with.
+pub fn get_settlement_fee(env: &Env, lease_id: u64) -> Option<SettlementFee> {
+    let key = DataKey::SettlementFee(lease_id);
+    let fee = env.storage().persistent().get(&key);
+    if fee.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+    }
+    fee
+}
+
 // ---------------------------------------------------------------------------
 // Derived per-entity state: settlement stats and revocation markers
 // ---------------------------------------------------------------------------
@@ -834,6 +906,15 @@ pub fn get_settlement(env: &Env, lease_id: u64) -> Result<Settlement, Error> {
     env.storage()
         .persistent()
         .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+    // Keep the locked fee alive with the proposal it belongs to: if only the
+    // settlement entry were extended, a long-pending proposal could outlive its
+    // fee and finalize without paying the withheld amount.
+    let fee_key = DataKey::SettlementFee(lease_id);
+    if env.storage().persistent().has(&fee_key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&fee_key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+    }
     Ok(settlement)
 }
 
