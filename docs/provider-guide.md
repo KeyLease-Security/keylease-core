@@ -135,7 +135,8 @@ stellar contract invoke \
 ```
 
 Finalization emits `lease_settled { lease_id, provider, verified_calls, payout,
-refund }` and transfers the payout to you and the refund to the consumer.
+protocol_fee, refund }` and transfers the net payout to you, the fee to the
+configured recipient and the refund to the consumer.
 
 Settle with `verified_calls = 0` to propose a full refund for a lease you could
 not serve.
@@ -231,8 +232,10 @@ amount on your behalf — there is no yield, and no one else can withdraw it.
 holds funds on your behalf after finalization, and there is no yield or custody
 to manage.
 
-- **Revenue recognised:** `verified_calls × rate_per_call` per settlement,
-  published in the `lease_settled` event at finalization.
+- **Revenue recognised:** `verified_calls × rate_per_call` gross, less the
+  protocol fee, per settlement. The `lease_settled` event publishes the gross
+  components separately: `payout` is what you receive and `protocol_fee` is what
+  the protocol withholds.
 - **Lifetime totals:** `service_stats --service_id <id>` returns
   `settled_leases`, `settled_calls` and `total_payout` for one service without
   replaying history. It counts every path that pays the provider — a finalized

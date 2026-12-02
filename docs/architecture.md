@@ -49,16 +49,22 @@ the proposed payout/refund split and any consumer challenge against it.
 ### SEP-41 token
 
 The registry holds no privileged token logic. It calls the standard SEP-41
-`transfer` on the token configured by the admin:
+`transfer` and `balance` methods on the token configured by the admin:
 
 - the **native Stellar Asset Contract** wraps XLM (the usual Testnet choice),
-- any custom SEP-41 asset works without a contract change,
+- custom SEP-41 assets must report truthful, stable balances and transfer exact
+  amounts; fee-on-transfer and rebasing tokens are unsupported,
 - `contracts/mock_token` exists only for tests and local sandboxes.
 
 The token boundary is a cross-contract call, so settlement and revocation only
 record claimable balances and the token is called by `claim`. That money path
 follows checks-effects-interactions (the balance is removed before the
 transfer) and is tested against a re-entrant token.
+Every inbound and outbound transfer is checked for an exact sender debit and
+recipient credit. A mismatch fails atomically with `InvalidTokenBehavior`. The
+token boundary is a cross-contract call, so the money paths follow
+checks-effects-interactions and are tested against fee-on-transfer and
+re-entrant tokens.
 
 ### Consumers of the ledger
 

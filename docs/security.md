@@ -23,6 +23,7 @@ custody, verification, monitoring, upgrade, and rollback records.
 | The admin adjudicates challenges honestly. | A compromised admin can zero a legitimate payout by upholding a challenge, or refuse to resolve one. It cannot redirect funds to itself. Use a cold or multisig admin. |
 | Soroban ledger time is monotonic and honest. | Validity windows would be unreliable. |
 | Consumers keep their own key safe. | Anyone with the consumer key can create leases that spend its balance. |
+| The admin configures a suitable protocol fee recipient. | Fees are paid to the configured address on provider-earned settlement amounts. |
 
 The provider is explicitly **untrusted** in the direction that matters: it cannot
 take more than it is owed, and it cannot prevent the consumer's refund.
@@ -81,6 +82,14 @@ take more than it is owed, and it cannot prevent the consumer's refund.
     proposal and a full consumer refund; there is no path that pays an arbitrary
     recipient.
 14. **Every mutation is authenticated.** No state-changing entry point trusts its
+11. **The admin cannot redirect user funds beyond the capped protocol fee.** It
+    can call `set_token`, `set_protocol_fee` (capped at 1,000 bps and charged only
+    on provider earnings at settlement), the upgrade entry points, the
+    admin-rotation entry points and `resolve_challenge`. Resolution only chooses
+    between the provider's proposal and a full consumer refund; apart from the
+    configured fee recipient and the split already recorded on chain, there is no
+    path that pays an arbitrary recipient.
+12. **Every mutation is authenticated.** No state-changing entry point trusts its
     caller without `require_auth()`. `finalize_settlement` is permissionless by
     design: it can only release the exact split already recorded on chain.
 15. **A sponsor cannot spend your balance.** `create_lease_for` calls
@@ -130,6 +139,65 @@ violation.
   `lease_status` alone.
 - Every lease has exactly one consumer, and it owns both access and the refund
   path for its entire TTL; a proposed settlement freezes that ownership.
+
+## Design decisions: token transfers and protocol fees
+
+These are the selected designs for issues #129 and #131.
+
+### #129 — fee-on-transfer token behavior
+
+Two strategies were considered:
+
+- **Balance-delta accounting** would accept fee-on-transfer tokens and record
+  only the amount received. It changes the lease's funded value from the
+  advertised `rate_per_call × requested_calls`, complicates call pricing and
+  refund expectations, and still requires checks on outgoing transfers to
+  avoid spending more than escrow holds.
+- **Reject non-exact transfers** preserves the current price and lease model.
+  The registry measures both sender and recipient balances before and after
+  each transfer and requires an exact debit and credit. Unexpected deltas
+  return `InvalidTokenBehavior`; Soroban transaction atomicity rolls back the
+  token call and all registry state, so no underfunded lease is created and no
+  settlement or refund is partially recorded.
+
+The registry uses the second strategy. Checks run on every inbound and
+outbound transfer, rather than only when `set_token` is called: configuration
+cannot safely probe a token without moving user funds, and a token's behavior
+could change after configuration. Fee-on-transfer tokens are therefore not
+supported; administrators must choose a token with exact transfer semantics.
+The guarantee depends on the token's `balance` implementation being truthful
+and stable during the check. It cannot defend against arbitrary malicious
+tokens that lie, rebase outside transfers, or otherwise break SEP-41 behavior.
+
+### #131 — capped protocol fee
+
+The fee is an unsigned integer in basis points (10,000 basis points = 100%),
+with a contract-enforced hard cap of 1,000 basis points (10%). Only the
+authenticated registry admin can set the fee and recipient together. A zero
+fee is valid and may have no recipient; a positive fee requires a recipient
+that is not the registry itself. New configuration keys are appended and
+default to zero fee / no recipient when absent, preserving existing instance
+storage and in-flight leases on upgrade.
+
+At settlement, the fee is floored to whole token units from the gross amount
+earned for `verified_calls` (`rate_per_call × verified_calls`). The provider
+receives gross earned amount minus the fee, and the consumer receives
+`locked_deposit - gross earned amount`. Thus rounding always favors the
+provider/consumer side rather than increasing the fee, and the unused consumer
+refund is never reduced by the fee. The amount is computed with checked,
+overflow-safe quotient/remainder arithmetic. The fee rate and recipient are read
+and locked when `settle_lease` proposes the split, so they apply even if the
+configuration changes before the challenge window closes; each change is
+observable through `protocol_fee_set` and the rate cannot exceed the hard cap.
+
+Revoked leases pay **no** protocol fee: the provider earned nothing through
+settlement, and the consumer's escape hatch returns the entire deposit. An upheld
+challenge likewise returns the full deposit, including any fee withheld by the
+proposal. For a finalized settlement,
+`provider_payment + protocol_fee + consumer_refund` must equal the recorded
+deposit. For revocation or an upheld challenge, `consumer_refund` equals that
+full deposit. The `lease_settled` event reports provider payment, fee, and
+refund separately.
 
 ## Threats considered
 
@@ -301,7 +369,7 @@ fake XLM; on Mainnet it costs someone's deposit.
 
 ## Known limitations
 
-These are real and tracked as Drips Wave issues rather than hidden.
+These remaining limitations are stated rather than hidden.
 
 - **Upgrade trust.** The admin can replace the contract Wasm. While using a multisig
   admin prevents a single compromised key from executing an unauthorized upgrade,

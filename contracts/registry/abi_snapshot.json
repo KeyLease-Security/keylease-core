@@ -90,6 +90,41 @@
   },
   {
     "function_v0": {
+      "doc": "Configure the protocol fee and its recipient. Admin only.\\n\\n`fee_bps` is in basis points (10,000 = 100%) and cannot exceed\\n[`MAX_PROTOCOL_FEE_BPS`]. A zero fee may have no recipient; a positive\\nfee requires one. The registry itself cannot be the recipient.\\n\\nThe configuration is read when a settlement is proposed, so it applies\\nto leases created before the change but never retroactively to a\\nsettlement already waiting out its challenge window.",
+      "name": "set_protocol_fee",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "fee_bps",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Queue a Wasm upgrade behind the mandatory [`UPGRADE_DELAY_SECS`] delay.\\n\\nAdmin only. `new_wasm_hash` is the hash produced by\\n`stellar contract upload`. A new proposal replaces a pending one and\\nrestarts the delay, so the exit window can never be shortened. The hash\\nand the execution ledger timestamp are stored and reported by\\n[`UpgradeProposed`]; clients can read them with\\n[`KeyLeaseRegistry::get_pending_upgrade`].\\n\\nThe upgrade entry points are deliberately **not** gated on the schema\\ncheck: if an upgrade installs the wrong Wasm (for example an older\\nschema, which stops the registry with `SchemaVersionUnsupported`), the\\nadmin must still be able to propose and execute the right one. After an\\nupgrade that raises the schema, every state-changing entry point returns\\n`SchemaMigrationRequired` until [`KeyLeaseRegistry::migrate`] runs.",
       "name": "propose_upgrade",
       "inputs": [
@@ -396,7 +431,7 @@
   },
   {
     "function_v0": {
-      "doc": "Lock a deposit and mint a time-bound lease.\\n\\nTransfers `rate_per_call * requested_calls` of the escrow token from\\n`consumer` into the registry, and records a lease that expires at\\n`ledger.timestamp() + duration_secs`. Requires `consumer` auth.\\n\\n`duration_secs` must be in `1..=MAX_LEASE_DURATION_SECS`. The upper bound\\nis a Soroban storage constraint: the lease's persistent entry is extended\\nfor the whole term plus the grace window, so a longer lease could be\\nevicted while escrow is still locked.\\n\\nThe resulting `rate_per_call * requested_calls` deposit must not exceed\\n`MAX_LEASE_DEPOSIT`; the bound is checked before the escrow token is\\ncalled, so an over-large lease moves nothing.\\n\\nReturns the new `lease_id`.",
+      "doc": "Lock a deposit and mint a time-bound lease.\\n\\nTransfers exactly `rate_per_call * requested_calls` of the escrow token\\nfrom `consumer` into the registry, and records a lease that expires at\\n`ledger.timestamp() + duration_secs`. Tokens with non-exact transfer\\nsemantics are rejected. Requires `consumer` auth.\\n\\n`duration_secs` must be in `1..=MAX_LEASE_DURATION_SECS`. The upper bound\\nis a Soroban storage constraint: the lease's persistent entry is extended\\nfor the whole term plus the grace window, so a longer lease could be\\nevicted while escrow is still locked.\\n\\nThe resulting `rate_per_call * requested_calls` deposit must not exceed\\n`MAX_LEASE_DEPOSIT`; the bound is checked before the escrow token is\\ncalled, so an over-large lease moves nothing.\\n\\nReturns the new `lease_id`.",
       "name": "create_lease",
       "inputs": [
         {
@@ -463,7 +498,7 @@
   },
   {
     "function_v0": {
-      "doc": "Propose a settlement and open the consumer challenge window. Requires\\nprovider auth.\\n\\nA lease may only be settled when it has **expired** or when\\n`verified_calls == allocated_calls` (the consumer got everything it\\npaid for, so there is no reason to wait). The proposal records\\n`verified_calls * rate_per_call` as the provider's payout and\\n`locked_deposit - payout` as the consumer's refund, but moves no funds.\\n\\nThe lease can no longer be settled again or revoked from this point. The\\npayout stays locked in escrow for [`CHALLENGE_WINDOW_SECS`] (24 hours),\\nduring which the consumer may call\\n[`crate::KeyLeaseRegistry::challenge_settlement`]. Once the window closes,\\nanyone may call [`crate::KeyLeaseRegistry::finalize_settlement`] to release\\nthe funds. A raised challenge is decided by the admin through\\n[`crate::KeyLeaseRegistry::resolve_challenge`]. The finalized split is\\nadded to the service's cumulative totals, which\\n[`KeyLeaseRegistry::service_stats`] reports.",
+      "doc": "Propose a settlement and open the consumer challenge window. Requires\\nprovider auth.\\n\\nA lease may only be settled when it has **expired** or when\\n`verified_calls == allocated_calls` (the consumer got everything it\\npaid for, so there is no reason to wait). The proposal records\\n`verified_calls * rate_per_call` as the gross amount earned, withholds\\nthe configured protocol fee from it, and records the remainder as the\\nprovider's payout plus `locked_deposit - gross earned` as the consumer's\\nrefund. It moves no funds.\\n\\nThe fee rate and recipient are read here and locked into the proposal, so\\na later `set_protocol_fee` cannot change a split already under challenge.\\nThe fee never reduces the unused consumer refund, and a revoked lease pays\\nno fee at all.\\n\\nThe lease can no longer be settled again or revoked from this point. The\\npayout stays locked in escrow for [`CHALLENGE_WINDOW_SECS`] (24 hours),\\nduring which the consumer may call\\n[`crate::KeyLeaseRegistry::challenge_settlement`]. Once the window closes,\\nanyone may ",
       "name": "settle_lease",
       "inputs": [
         {
@@ -738,6 +773,27 @@
           "result": {
             "ok_type": "address",
             "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Return the configured protocol fee in basis points and its recipient.\\n\\nOlder instances without fee configuration return `(0, None)`.",
+      "name": "get_protocol_fee",
+      "inputs": [],
+      "outputs": [
+        {
+          "tuple": {
+            "value_types": [
+              "u32",
+              {
+                "option": {
+                  "value_type": "address"
+                }
+              }
+            ]
           }
         }
       ]
@@ -1106,6 +1162,47 @@
           "doc": "SEP-41 token contract (SAC or custom) used for deposits and payouts.",
           "name": "token",
           "type_": "address",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the admin updates the protocol fee configuration.",
+      "lib": "",
+      "name": "ProtocolFeeSet",
+      "prefix_topics": [
+        "protocol_fee_set"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that authorized the change.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Fee in basis points (10,000 basis points = 100%).",
+          "name": "fee_bps",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Recipient of non-zero settlement fees, if configured.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          },
           "location": "data"
         }
       ],
@@ -1584,8 +1681,14 @@
           "location": "data"
         },
         {
-          "doc": "Amount paid to the provider.",
+          "doc": "Net amount paid to the provider after the protocol fee.",
           "name": "payout",
+          "type_": "i128",
+          "location": "data"
+        },
+        {
+          "doc": "Protocol fee withheld from the gross amount earned.",
+          "name": "protocol_fee",
           "type_": "i128",
           "location": "data"
         },
@@ -2164,6 +2267,26 @@
           "doc": "The contract is currently paused by admin emergency action. New\\nservice registrations and lease creations are refused; settlements and\\nconsumer revocations remain available.",
           "name": "ContractPaused",
           "value": 44
+        },
+        {
+          "doc": "A token transfer did not debit and credit the requested amount exactly.",
+          "name": "InvalidTokenBehavior",
+          "value": 45
+        },
+        {
+          "doc": "The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`.",
+          "name": "FeeTooHigh",
+          "value": 46
+        },
+        {
+          "doc": "A non-zero protocol fee requires a configured recipient.",
+          "name": "FeeRecipientNotSet",
+          "value": 47
+        },
+        {
+          "doc": "The registry itself cannot receive protocol fees.",
+          "name": "InvalidFeeRecipient",
+          "value": 48
         }
       ]
     }
