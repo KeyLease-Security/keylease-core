@@ -14,6 +14,9 @@ custody, verification, monitoring, upgrade, and rollback records.
 
 | Assumption | Consequence if violated |
 | --- | --- |
+| The admin configures a well-behaved SEP-41 token. | A malicious token contract could revert claims and stall settlement payouts. It cannot pay a balance twice: `settled` is persisted before crediting, the claimable entry is removed before the transfer, and a re-entrant token is rejected (`NothingToClaim`). |
+| The admin does not upgrade to a malicious Wasm. | An upgrade can change the contract logic. The admin key should be cold or multisig; upgrades emit `contract_upgraded`. |
+| The provider reports `verified_calls` honestly, unless the service opts into signed receipts. | It can under-report (it gets paid less) but never over-report past `allocated_calls`. With a receipt key configured, the count must be covered by a provider signature bound to the contract, lease, service and call count. |
 | The admin configures a well-behaved SEP-41 token. | A malicious token contract could revert transfers and stall settlement. It cannot be paid twice: `settled` is persisted before the transfer, and a re-entrant token is rejected (`LeaseAlreadySettled`). |
 | The admin does not upgrade to a malicious Wasm. | An upgrade can change the contract logic. The admin key should be cold or multisig. Upgrades now require a 24h on-ledger delay and emit `upgrade_proposed` with the hash and execution ledger, so consumers can exit; execution emits `contract_upgraded`. |
 | The provider reports `verified_calls` honestly, or the consumer and admin can correct it. | It can under-report (it gets paid less) and can over-report up to `allocated_calls`; the consumer has 24h to challenge the report, and the admin resolves the dispute. |
@@ -36,37 +39,49 @@ take more than it is owed, and it cannot prevent the consumer's refund.
 3. **Only the consumer can revoke, and only after the grace window.** Combined
    checks for ownership, expiry and elapsed grace (`Unauthorized`,
    `LeaseNotExpired`, `RevokeWindowNotElapsed`).
-4. **Early cancellation needs the provider's consent.** Only the consumer can
+4. **A lease releases funds once.** Every money path checks `settled` first,
+   persists `settled = true`, credits pull-payment balances, and `claim`
+   removes the balance before calling the token (`LeaseAlreadySettled`,
+   `NothingToClaim`). Checks-effects-interactions is enforced by
+   `test_reentrant_token_cannot_claim_a_balance_twice`.
+5. **Overflow aborts.** Deposit, top-up, payout and expiry arithmetic use
+6. **Early cancellation needs the provider's consent.** Only the consumer can
    request or withdraw, only the owning provider can approve or reject, and only
    approval moves funds (`Unauthorized`, `CancellationNotRequested`). A request
    never blocks use, settlement or revocation and expires with the lease.
-5. **A lease releases funds once.** A settlement is proposed once (`settled` is
+7. **A lease releases funds once.** A settlement is proposed once (`settled` is
    persisted at proposal time), its state is persisted as `Finalized` before any
    token call, and every payout path rejects an already-finalized settlement
    (`LeaseAlreadySettled`, `SettlementFinalized`). Checks-effects-interactions is
    enforced by `test_reentrant_token_cannot_settle_a_lease_twice`; the service's
    running totals are written before the transfers, so a re-entrant token cannot
    inflate them either.
-6. **The payout is locked during a dispute.** A pending settlement cannot be
+8. **The payout is locked during a dispute.** A pending settlement cannot be
    finalized before `challengeable_until`, and a challenged one cannot be
    finalized at all until the admin resolves it (`ChallengeWindowStillOpen`,
    `SettlementChallenged`).
-7. **Overflow aborts.** Deposit, payout, refund and expiry arithmetic use
+9. **Overflow aborts.** Deposit, payout, refund and expiry arithmetic use
    `checked_mul`/`checked_add`/`checked_sub` and revert with `Overflow`.
-8. **Lease durations are storage-safe.** Durations above
+10. **Lease durations are storage-safe.** Durations above
    `MAX_LEASE_DURATION_SECS` (30 days) revert with `DurationTooLong`, and the
    persistent entry is extended for the term plus the grace window, so escrow
    cannot be evicted while it is claimable.
-9. **A single lease cannot escrow an unbounded amount.** A deposit that fits
+11. **A single lease cannot escrow an unbounded amount.** A deposit that fits
    `i128` but exceeds `MAX_LEASE_DEPOSIT` reverts with `DepositTooLarge`, before
    the lease id is allocated and before the token is called. Checked arithmetic
    alone cannot catch this: a product can be perfectly representable and still
    be three orders of magnitude more than the consumer meant to lock.
-10. **Listed prices are leasable.** `register_service` rejects `rate_per_call`
+12. **Listed prices are leasable.** `register_service` rejects `rate_per_call`
     above `MAX_RATE_PER_CALL`, which equals `MAX_LEASE_DEPOSIT`. A service can
     therefore never be listed at a price that cannot fund even the smallest
     (one-call) lease, and the worst legal `rate × calls` product stays far inside
     `i128`, so a consumer's quote is always the amount that moves.
+13. **The admin cannot redirect user funds.** It can call `set_token`, the
+    upgrade entry points, the admin-rotation entry points and
+    `resolve_challenge`. Resolution only chooses between the provider's
+    proposal and a full consumer refund; there is no path that pays an arbitrary
+    recipient.
+14. **Every mutation is authenticated.** No state-changing entry point trusts its
 11. **The admin cannot redirect user funds beyond the capped protocol fee.** It
     can call `set_token`, `set_protocol_fee` (capped at 1,000 bps and charged only
     on provider earnings at settlement), the upgrade entry points, the
@@ -77,24 +92,24 @@ take more than it is owed, and it cannot prevent the consumer's refund.
 12. **Every mutation is authenticated.** No state-changing entry point trusts its
     caller without `require_auth()`. `finalize_settlement` is permissionless by
     design: it can only release the exact split already recorded on chain.
-13. **A sponsor cannot spend your balance.** `create_lease_for` calls
+15. **A sponsor cannot spend your balance.** `create_lease_for` calls
     `require_auth()` on the delegate *and* the consumer, and the deposit is
     transferred from the consumer; the refund and revoke paths stay bound to the
     consumer alone. Missing either signature reverts before any state changes.
-14. **Revocation is not settlement.** A reclaimed lease reports
+16. **Revocation is not settlement.** A reclaimed lease reports
     `LeaseStatus::Revoked`, keeps `used_calls == 0`, pays the provider nothing,
     and is excluded from `service_stats`, so revenue reporting cannot be
     confused with a refund. An approved early cancellation is the opposite case:
     the provider was paid for served calls, so it is counted like any other
     settlement.
-15. **Every mutation is observable.** Each transition emits a typed Soroban event
+17. **Every mutation is observable.** Each transition emits a typed Soroban event
     with no secret material in it.
-16. **Only the current consumer can transfer, and never after settlement.**
+18. **Only the current consumer can transfer, and never after settlement.**
     `transfer_lease` rewrites the single `Lease.consumer` field, so access and the
     refund path always belong to the same address (`Unauthorized`,
     `LeaseNotTransferable`, `InvalidConsumer`). A pending early-cancellation
     request is cleared so the previous owner cannot trigger a payout.
-17. **The admin role changes hands only with both signatures.** `propose_admin`
+19. **The admin role changes hands only with both signatures.** `propose_admin`
     needs the current admin, `accept_admin` needs the proposed address, and a
     proposal expires after `ADMIN_TRANSFER_WINDOW_SECS` (7 days).
 
@@ -104,9 +119,15 @@ Asserted in `contracts/registry/src/test.rs`. The
 [contract reference](contract-reference.md) lists the exact error code for each
 violation.
 
+- `payout + refund == locked_deposit` for every lease.
+- `claimable(provider) + claimable(consumer)` equals the sum of every unsettled
+  credit and every stroop credited is withdrawable exactly once.
 - `payout + refund == locked_deposit` for every settlement and every approved
   early cancellation.
 - A settled lease never transitions again.
+- `settled` is true on-chain before any balance is credited or value leaves the
+  contract.
+- No lease can leave more value than was escrowed.
 - `settled` is true on-chain before any value leaves the contract.
 - A settlement is `Finalized` on-chain before any value leaves the contract.
 - No settlement can release more value than was escrowed.
@@ -190,6 +211,9 @@ refund separately.
 | Admin upholds every challenge to deny payouts | On-chain `lease_challenge_resolved` events; admin should be cold/multisig; consumer and provider can both observe |
 | Attacker settles someone else's lease | `service.provider == provider` check |
 | Attacker revokes someone else's lease | `lease.consumer == consumer` check |
+| Re-entrant token pays a balance twice | balance removed before transfer; adversarial test |
+| A receipt is reused on another lease, service or deployment | receipt binds contract, lease, service and call count |
+| Batch settlement partially applies | validate-all pass before any state change; transaction atomicity |
 | Attacker transfers someone else's lease | `lease.consumer == consumer` check + `require_auth` on the current consumer |
 | Consumer transfers, then revokes as the old owner | Ownership is one field; the revoke/refund path reads the new consumer |
 | Lease changes hands after payout | `settled` check in `transfer_lease` (`LeaseNotTransferable`) |
@@ -354,6 +378,12 @@ These remaining limitations are stated rather than hidden.
   it. Transferring a service is a `wave-medium` issue.
 - **No rate updates.** Changing `rate_per_call` requires registering a new
   service; in-flight leases keep their original escrow.
+- **Settlement is a single report by default.** The contract trusts the
+  provider's `verified_calls` unless the service opts into signed usage
+  receipts. Even then the signature proves the provider attested to a count, not
+  that an HTTP request was served; consumers remain protected by the fixed
+  allotment and the refund path.
+- **Not audited.** Do not escrow mainnet value you would be unhappy to lose.
 - **Settlement disputes are adjudicated, not proven.** The contract trusts the
   provider's `verified_calls` unless the consumer challenges it. The challenge is
   a 32-byte evidence commitment, and the admin decides off chain; the contract
