@@ -420,8 +420,6 @@ The registry transfers `500_000_000` from the consumer into escrow and sets
 
 **2a. `settle_lease` after 1 hour with 320 calls consumed**
 
-```
-payout = 1_000_000 × 320 = 320_000_000   (credit the provider)
 ```text
 payout = 1_000_000 × 320 = 320_000_000   (32 XLM to the provider)
 refund = 500_000_000 − 320_000_000
@@ -436,8 +434,6 @@ does not dispute them, `finalize_settlement` releases 32 XLM to the provider and
 
 **2b. Provider goes dark; consumer calls `revoke_expired_lease` after 24h**
 
-```
-refund = locked_deposit = 500_000_000    (50 XLM credit, withdrawn with claim)
 ```text
 refund = locked_deposit = 500_000_000    (50 XLM, the full deposit)
 ```
@@ -532,41 +528,41 @@ These must hold for every reachable state. They are asserted in tests.
    overflow rather than truncating.
 6. **Claimable storage.** A lease's persistent entry outlives its term plus the
    grace window (`MAX_LEASE_DURATION_SECS = 30 days`).
-5. **Checked math.** Deposit, payout, refund and timestamp arithmetic abort on
+7. **Checked math.** Deposit, payout, refund and timestamp arithmetic abort on
    overflow rather than truncating.
-6. **Consented early exit.** An early cancellation releases `rate × served_calls`
-1. **Conservation.** For every settlement, `payout + refund == locked_deposit`.
-2. **Single release.** A settled lease can never be settled or revoked again
+8. **Consented early exit.** An early cancellation releases `rate × served_calls`
+9. **Conservation.** For every settlement, `payout + refund == locked_deposit`.
+10. **Single release.** A settled lease can never be settled or revoked again
    (`LeaseAlreadySettled`), and a finalized settlement is persisted before any
    token call.
-3. **Bounded claim.** A provider can never receive more than
+11. **Bounded claim.** A provider can never receive more than
    `allocated_calls × rate_per_call`, and only for a service it owns.
-4. **Locked while disputed.** No payout leaves escrow while a challenge is
+12. **Locked while disputed.** No payout leaves escrow while a challenge is
    active; only the admin can resolve it.
-5. **Consented early exit.** An early cancellation releases `rate × served_calls`
+13. **Consented early exit.** An early cancellation releases `rate × served_calls`
    to the provider and `rate × unused_calls` to the consumer, with
    `payout + refund == locked_deposit`, and only after the provider approves.
-6. **Guaranteed exit.** Every lease has a consumer path to a full refund, through
+14. **Guaranteed exit.** Every lease has a consumer path to a full refund, through
    the revoke path, the challenge path or an approved early cancellation.
-7. **Checked math.** Deposit, payout and timestamp arithmetic abort on overflow
+15. **Checked math.** Deposit, payout and timestamp arithmetic abort on overflow
    rather than truncating.
-8. **Claimable storage.** A lease's persistent entry outlives its term plus the
+16. **Claimable storage.** A lease's persistent entry outlives its term plus the
    grace window (`MAX_LEASE_DURATION_SECS = 30 days`), so does the revocation
    marker recorded against it, and settlement entries are kept for the standard
    persistent horizon.
-9. **Funded, computable prices.** `register_service` rejects `rate_per_call`
+17. **Funded, computable prices.** `register_service` rejects `rate_per_call`
    above `MAX_RATE_PER_CALL`, and `create_lease` rejects a
    `rate_per_call × requested_calls` above `MAX_LEASE_DEPOSIT`. The two bounds
    are the same number, so every listed price can fund at least a one-call lease
    and no accepted lease can quote a deposit `i128` cannot hold.
-10. **Refund ownership.** Whoever created a lease — consumer or delegate — the
+18. **Refund ownership.** Whoever created a lease — consumer or delegate — the
     **consumer** is debited, is the refund recipient, and is the only address
     that can revoke.
-11. **Distinct closure.** A lease closed by the provider reads `Settled`; one
+19. **Distinct closure.** A lease closed by the provider reads `Settled`; one
     reclaimed by the consumer or ended by a cancellation the provider declined
     reads differently from revenue. Only finalized settlements that paid the
     provider enter `service_stats`.
-12. **Single owner.** `Lease.consumer` is the only ownership record, so a
+20. **Single owner.** `Lease.consumer` is the only ownership record, so a
     transfer moves access and the refund path in one save. A proposed settlement
     freezes that field until the dispute is resolved.
 

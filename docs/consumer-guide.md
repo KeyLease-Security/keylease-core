@@ -249,9 +249,13 @@ stellar contract invoke \
 
 Credits accumulate across leases, so a single `claim` can withdraw several
 refunds. Check the balance with `claimable_balance --beneficiary $CONSUMER`.
+
+```bash
+stellar contract invoke \
+  --id $REGISTRY --source-account $CONSUMER --network testnet \
   --send=yes -- challenge_settlement \
      --consumer $CONSUMER --lease_id 1 \
-     --evidence_hash <sha256-of-your-evidence>
+  --evidence_hash sha256-of-your-evidence
 ```
 
 The challenge freezes the payout until the registry admin resolves it. If the

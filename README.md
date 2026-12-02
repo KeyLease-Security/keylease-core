@@ -359,46 +359,46 @@ invariants:
    balance before transferring, so a re-entrant SEP-41 token cannot be paid
    twice. `test_reentrant_token_cannot_claim_a_balance_twice` installs a hostile
    token that calls back into `claim` and asserts the second attempt is rejected.
-1. **Checked arithmetic everywhere.** Deposit (`rate × calls`) and payout math
+3. **Checked arithmetic everywhere.** Deposit (`rate × calls`) and payout math
    use `checked_mul`/`checked_add`; overflow aborts the transaction instead of
    minting a cheap lease or a truncated refund.
-2. **Checks-effects-interactions.** Settlement is persisted (`settled = true`)
+4. **Checks-effects-interactions.** Settlement is persisted (`settled = true`)
    before any token call, and a settlement is marked finalized before its
    transfers, so a re-entrant SEP-41 token cannot be paid twice.
    `test_reentrant_token_cannot_settle_a_lease_twice` installs a hostile token
    that calls back into `settle_lease` during the payout and asserts the second
    attempt is rejected.
-3. **Bounded provider claims.** A provider can never withdraw more than
+5. **Bounded provider claims.** A provider can never withdraw more than
    `allocated_calls × rate_per_call`, and only for leases it owns
    (`InvalidCalls`, `Unauthorized`).
-4. **Guaranteed consumer exit.** A provider that never settles cannot strand
+6. **Guaranteed consumer exit.** A provider that never settles cannot strand
    funds: after expiry + 24h the consumer reclaims the full deposit. Once a
    settlement is proposed, the consumer's 24-hour challenge window and the
    admin's resolution are the remedy.
-5. **TTL-safe leases.** `create_lease` caps `duration_secs` at
+7. **TTL-safe leases.** `create_lease` caps `duration_secs` at
    `MAX_LEASE_DURATION_SECS` (30 days) and extends the lease's persistent entry
    for its whole term plus the grace window, so escrow cannot be evicted while
    it is still claimable. Every extension is clamped to
    `MAX_ENTRY_TTL_LEDGERS` (90 days) and to the network's live `maxEntryTtl`, so
    no entry horizon is derived only from a stored `expires_at`.
-6. **Bounded deposits.** `create_lease` rejects a `rate_per_call ×
+8. **Bounded deposits.** `create_lease` rejects a `rate_per_call ×
    requested_calls` product above `MAX_LEASE_DEPOSIT` with `DepositTooLarge`,
    before allocating a lease id or calling the token. Checked arithmetic cannot
    cover this: a product can fit `i128` and still be far more than the consumer
    meant to lock.
-7. **Listed prices are leasable.** `register_service` caps `rate_per_call` at
+9. **Listed prices are leasable.** `register_service` caps `rate_per_call` at
    `MAX_RATE_PER_CALL`, which equals `MAX_LEASE_DEPOSIT` — so no service can be
    advertised at a price that cannot fund even a one-call lease, and every
    accepted deposit and payout stays inside `i128`.
-8. **Explicit authorization.** Every state-changing entry point calls
+10. **Explicit authorization.** Every state-changing entry point calls
    `require_auth()` on the actor it claims to represent, and cross-checks that
    actor against stored ownership where relevant. A delegate sponsoring
    `create_lease_for` needs the consumer's signature as well, so no third party
    can lock a balance it does not own.
-9. **Revocation is not settlement.** A reclaimed lease reports
+11. **Revocation is not settlement.** A reclaimed lease reports
    `LeaseStatus::Revoked`, keeps `used_calls == 0`, and never enters
    `service_stats`, so refund and revenue stay distinguishable to any reader.
-10. **Bounded admin.** The admin can configure the token, upgrade the Wasm and
+12. **Bounded admin.** The admin can configure the token, upgrade the Wasm and
    hand the role over with a two-step `propose_admin` / `accept_admin`. It
    cannot move escrowed funds.
 

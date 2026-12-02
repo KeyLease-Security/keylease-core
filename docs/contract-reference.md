@@ -879,9 +879,11 @@ Extend an active lease with more calls and/or more time.
 - **Effects:** persists the extended lease (extending its TTL) **first**, then
   `transfer(consumer → contract, added_deposit)`; the transfer is skipped when
   only duration is added.
-- **Events:** `lease_topped_up { lease_id, consumer, additional_calls, additional_duration_secs, new_expires_at, added_deposit }`.
+- **Events:** `lease_topped_up { lease_id, consumer, additional_calls,
+  additional_duration_secs, new_expires_at, added_deposit }`.
 - **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseAlreadySettled`,
   `LeaseExpired`, `InvalidTopUp`, `DurationTooLong`, `TokenNotSet`, `Overflow`.
+
 ### `transfer_lease`
 
 ```rust
@@ -958,6 +960,7 @@ Settle a lease that belongs to a receipt-protected service.
 - **Preconditions:** the service has a receipt key, the lease is settleable, and
   `receipt` is a valid ed25519 signature over the payload below.
 - **Signed payload** (`101` bytes):
+
   ```text
   "KeyLease/usage-receipt/v1"   domain, 25 bytes
   || contract address StrKey   56 bytes
@@ -965,6 +968,7 @@ Settle a lease that belongs to a receipt-protected service.
   || service_id                u64 big-endian
   || verified_calls            u32 big-endian
   ```
+
 - **Effects:** identical to `settle_lease`.
 - **Events:** `lease_settled { lease_id, provider, verified_calls, payout, refund }`.
 - **Errors:** `LeaseNotFound`, `LeaseAlreadySettled`, `InvalidCalls`,

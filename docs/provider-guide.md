@@ -120,6 +120,7 @@ stellar contract invoke \
   --id $REGISTRY --source-account provider --network testnet \
   --send=yes -- claim --beneficiary $PROVIDER
 ```
+
 That call moves no funds. It records `verified_calls × rate_per_call` as your
 payout, records the rest as the consumer's refund, and emits
 `lease_settlement_proposed { lease_id, provider, verified_calls, payout, refund,

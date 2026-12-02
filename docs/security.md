@@ -44,63 +44,63 @@ take more than it is owed, and it cannot prevent the consumer's refund.
    `NothingToClaim`). Checks-effects-interactions is enforced by
    `test_reentrant_token_cannot_claim_a_balance_twice`.
 5. **Overflow aborts.** Deposit, top-up, payout and expiry arithmetic use
-4. **Early cancellation needs the provider's consent.** Only the consumer can
+6. **Early cancellation needs the provider's consent.** Only the consumer can
    request or withdraw, only the owning provider can approve or reject, and only
    approval moves funds (`Unauthorized`, `CancellationNotRequested`). A request
    never blocks use, settlement or revocation and expires with the lease.
-5. **A lease releases funds once.** A settlement is proposed once (`settled` is
+7. **A lease releases funds once.** A settlement is proposed once (`settled` is
    persisted at proposal time), its state is persisted as `Finalized` before any
    token call, and every payout path rejects an already-finalized settlement
    (`LeaseAlreadySettled`, `SettlementFinalized`). Checks-effects-interactions is
    enforced by `test_reentrant_token_cannot_settle_a_lease_twice`; the service's
    running totals are written before the transfers, so a re-entrant token cannot
    inflate them either.
-6. **The payout is locked during a dispute.** A pending settlement cannot be
+8. **The payout is locked during a dispute.** A pending settlement cannot be
    finalized before `challengeable_until`, and a challenged one cannot be
    finalized at all until the admin resolves it (`ChallengeWindowStillOpen`,
    `SettlementChallenged`).
-7. **Overflow aborts.** Deposit, payout, refund and expiry arithmetic use
+9. **Overflow aborts.** Deposit, payout, refund and expiry arithmetic use
    `checked_mul`/`checked_add`/`checked_sub` and revert with `Overflow`.
-8. **Lease durations are storage-safe.** Durations above
+10. **Lease durations are storage-safe.** Durations above
    `MAX_LEASE_DURATION_SECS` (30 days) revert with `DurationTooLong`, and the
    persistent entry is extended for the term plus the grace window, so escrow
    cannot be evicted while it is claimable.
-9. **A single lease cannot escrow an unbounded amount.** A deposit that fits
+11. **A single lease cannot escrow an unbounded amount.** A deposit that fits
    `i128` but exceeds `MAX_LEASE_DEPOSIT` reverts with `DepositTooLarge`, before
    the lease id is allocated and before the token is called. Checked arithmetic
    alone cannot catch this: a product can be perfectly representable and still
    be three orders of magnitude more than the consumer meant to lock.
-10. **Listed prices are leasable.** `register_service` rejects `rate_per_call`
+12. **Listed prices are leasable.** `register_service` rejects `rate_per_call`
     above `MAX_RATE_PER_CALL`, which equals `MAX_LEASE_DEPOSIT`. A service can
     therefore never be listed at a price that cannot fund even the smallest
     (one-call) lease, and the worst legal `rate × calls` product stays far inside
     `i128`, so a consumer's quote is always the amount that moves.
-11. **The admin cannot redirect user funds.** It can call `set_token`, the
+13. **The admin cannot redirect user funds.** It can call `set_token`, the
     upgrade entry points, the admin-rotation entry points and
     `resolve_challenge`. Resolution only chooses between the provider's
     proposal and a full consumer refund; there is no path that pays an arbitrary
     recipient.
-12. **Every mutation is authenticated.** No state-changing entry point trusts its
+14. **Every mutation is authenticated.** No state-changing entry point trusts its
     caller without `require_auth()`. `finalize_settlement` is permissionless by
     design: it can only release the exact split already recorded on chain.
-13. **A sponsor cannot spend your balance.** `create_lease_for` calls
+15. **A sponsor cannot spend your balance.** `create_lease_for` calls
     `require_auth()` on the delegate *and* the consumer, and the deposit is
     transferred from the consumer; the refund and revoke paths stay bound to the
     consumer alone. Missing either signature reverts before any state changes.
-14. **Revocation is not settlement.** A reclaimed lease reports
+16. **Revocation is not settlement.** A reclaimed lease reports
     `LeaseStatus::Revoked`, keeps `used_calls == 0`, pays the provider nothing,
     and is excluded from `service_stats`, so revenue reporting cannot be
     confused with a refund. An approved early cancellation is the opposite case:
     the provider was paid for served calls, so it is counted like any other
     settlement.
-15. **Every mutation is observable.** Each transition emits a typed Soroban event
+17. **Every mutation is observable.** Each transition emits a typed Soroban event
     with no secret material in it.
-16. **Only the current consumer can transfer, and never after settlement.**
+18. **Only the current consumer can transfer, and never after settlement.**
     `transfer_lease` rewrites the single `Lease.consumer` field, so access and the
     refund path always belong to the same address (`Unauthorized`,
     `LeaseNotTransferable`, `InvalidConsumer`). A pending early-cancellation
     request is cleared so the previous owner cannot trigger a payout.
-17. **The admin role changes hands only with both signatures.** `propose_admin`
+19. **The admin role changes hands only with both signatures.** `propose_admin`
     needs the current admin, `accept_admin` needs the proposed address, and a
     proposal expires after `ADMIN_TRANSFER_WINDOW_SECS` (7 days).
 
