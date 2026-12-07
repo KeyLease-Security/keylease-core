@@ -308,7 +308,7 @@ jobs:
       # pinned to match the tool contributors run locally, and `_typos.toml` in
       # the repository root holds the project dictionary, so a local `typos` run
       # reports exactly what this job reports. Findings fail the job.
-      - uses: crate-ci/typos@v1.52.2
+      - uses: crate-ci/typos@v1.53.0
 
   markdown:
     name: Markdown Lint
