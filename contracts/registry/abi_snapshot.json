@@ -1500,6 +1500,156 @@
     }
   },
   {
+    "function_v0": {
+      "doc": "Grant service access to one presenter, or pass None to revoke access.",
+      "name": "set_usage_delegate",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "delegate",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Read the authorized presenter of a usable lease without extending TTL.",
+      "name": "get_usage_delegate",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "option": {
+                "value_type": "address"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Read active services from a bounded range, passing next_start as after.",
+      "name": "get_active_services",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "after",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "ServicePage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "List open challenges by ascending lease id, strictly after the cursor.",
+      "name": "get_challenged_leases",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "after",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "ChallengePage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Revoke 1 to 12 distinct expired leases and refund their owner atomically.",
+      "name": "revoke_expired_leases",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_ids",
+          "type_": {
+            "vec": {
+              "element_type": "u64"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
     "udt_struct_v0": {
       "doc": "A read-only snapshot of a lease and its derived admission state.",
       "lib": "",
@@ -1569,6 +1719,34 @@
               }
             ]
           }
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
+      "doc": "Open challenges, ordered by lease id.",
+      "lib": "",
+      "name": "ChallengePage",
+      "fields": [
+        {
+          "doc": "No candidates remain beyond this page.",
+          "name": "done",
+          "type_": "bool"
+        },
+        {
+          "doc": "Challenged ids that still have a live settlement.",
+          "name": "lease_ids",
+          "type_": {
+            "vec": {
+              "element_type": "u64"
+            }
+          }
+        },
+        {
+          "doc": "Last index candidate examined. Pass back as `after`.",
+          "name": "next",
+          "type_": "u64"
         }
       ]
     }
@@ -2549,6 +2727,47 @@
     }
   },
   {
+    "event_v0": {
+      "doc": "The consumer changed who may present the lease for service.",
+      "lib": "",
+      "name": "UsageDelegateChanged",
+      "prefix_topics": [
+        "usage_delegate_changed"
+      ],
+      "params": [
+        {
+          "doc": "Event payload version.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Lease whose access changed.",
+          "name": "lease_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Owner authorizing the change.",
+          "name": "consumer",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "New presenter, or None when revoked.",
+          "name": "delegate",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
     "udt_error_enum_v0": {
       "doc": "Contract-level error codes returned by [`crate::KeyLeaseRegistry`].\\n * Codes are stable and start at 1 (`0` is reserved by the host for success).\\n * New codes must be appended; codes are part of the ABI.\\n * The full mapping is pinned by `ERROR_ABI` in `test.rs`; extend it on append.",
       "lib": "",
@@ -2823,6 +3042,16 @@
           "doc": "Signatures are not in strictly ascending lexicographical order by signer.",
           "name": "InvalidAttestorOrder",
           "value": 53
+        },
+        {
+          "doc": "No lease ids supplied or more than MAX_REVOKE_BATCH.",
+          "name": "InvalidBatchSize",
+          "value": 54
+        },
+        {
+          "doc": "A refund batch contains a repeated id.",
+          "name": "DuplicateLeaseId",
+          "value": 55
         }
       ]
     }

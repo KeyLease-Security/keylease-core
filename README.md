@@ -122,6 +122,11 @@ keylease-core/
 | `set_service_attestors(provider, service_id, config)` | `provider` | Configure, rotate, or clear an M-of-N threshold `AttestorSet`. Emits `service_attestors_set`. |
 | `create_lease(consumer, service_id, requested_calls, duration_secs) -> u64` | `consumer` | Lock `rate × calls` and mint a lease. Emits `lease_created`. |
 | `create_lease_for(delegate, consumer, service_id, requested_calls, duration_secs) -> u64` | `delegate` + `consumer` | Mint a lease for `consumer`, submitted and co-signed by `delegate`. Emits `lease_created`. |
+| `set_usage_delegate(consumer, lease_id, delegate)` | `consumer` | Allow one presenter, or clear with `None`. Transfer clears access. |
+| `get_usage_delegate(lease_id)` | — | Read the current presenter without changing the owner or refund recipient. |
+| `revoke_expired_leases(consumer, lease_ids)` | `consumer` | Refund 1–12 distinct eligible leases atomically, with one event per lease. |
+| `get_active_services(after, limit)` | — | Filter a catalogue range. Continue with `next_start` until `done`. |
+| `get_challenged_leases(after, limit)` | — | List open challenges by lease id. Continue with `next` until `done`. |
 | `transfer_lease(consumer, lease_id, new_consumer)` | `consumer` | Assign an unsettled lease, moving access and the refund path. Emits `lease_transferred`. |
 | `quote_lease(service_id, requested_calls, duration_secs) -> LeaseQuote` | — | Read-only deposit and expiry `create_lease` would produce, with the same validation. |
 | `settle_lease(provider, lease_id, verified_calls)` | `provider` | Propose the split: gross earned minus the locked protocol fee to the provider, the rest of the deposit back to the consumer. Opens the 24h challenge window. Emits `lease_settlement_proposed`. |

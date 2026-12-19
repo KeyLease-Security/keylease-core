@@ -525,3 +525,18 @@ pub struct EmergencyUnpaused {
     /// Admin that authorized the unpause.
     pub admin: Address,
 }
+
+/// The consumer changed who may present the lease for service.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UsageDelegateChanged {
+    /// Event payload version.
+    pub schema_version: u32,
+    /// Lease whose access changed.
+    #[topic]
+    pub lease_id: u64,
+    /// Owner authorizing the change.
+    pub consumer: Address,
+    /// New presenter, or None when revoked.
+    pub delegate: Option<Address>,
+}

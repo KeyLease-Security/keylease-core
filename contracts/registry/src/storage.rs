@@ -193,12 +193,10 @@ pub enum DataKey {
     /// Optional M-of-N threshold attestor set for a service (persistent storage).
     /// Appended; an absent key means no threshold set is configured.
     ServiceAttestorSet(u64),
-    /// Lifetime settlement totals across all services owned by a provider.
-    ProviderStats(Address),
-    /// Settlement ids waiting for challenge-window finalization (persistent storage).
-    PendingSettlements,
-    /// Accounting for calls already paid by partial settlement slices.
-    PartialSettlement(u64),
+    /// Optional presenter, stored separately to preserve legacy leases.
+    UsageDelegate(u64),
+    /// Persistent bitmap keyed by bit shift and aligned id prefix.
+    Challenges(u32, u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -539,7 +537,7 @@ pub fn get_service(env: &Env, service_id: u64) -> Result<Service, Error> {
 /// skipped, so `done` rather than the page length is the end marker. Looking
 /// at a service extends no TTL; callers that need an entry to stay alive use
 /// [`crate::KeyLeaseRegistry::bump_service`].
-pub fn services_page(env: &Env, start: u64, limit: u32) -> ServicePage {
+pub fn services_page(env: &Env, start: u64, limit: u32, active_only: bool) -> ServicePage {
     let count = service_count(env);
     let first = start.max(1);
     let end = first.saturating_add(limit as u64);
@@ -547,8 +545,14 @@ pub fn services_page(env: &Env, start: u64, limit: u32) -> ServicePage {
     let mut next = first;
 
     while next < end && next <= count {
-        if let Some(service) = env.storage().persistent().get(&DataKey::Service(next)) {
-            services.push_back(service);
+        if let Some(service) = env
+            .storage()
+            .persistent()
+            .get::<_, Service>(&DataKey::Service(next))
+        {
+            if !active_only || service.is_active {
+                services.push_back(service);
+            }
         }
         next += 1;
     }
@@ -1233,5 +1237,109 @@ pub fn leases_page(env: &Env, start: u64, limit: u32) -> LeasePage {
         leases,
         next_start: next,
         done: next > count,
+    }
+}
+
+pub fn usage_delegate(env: &Env, id: u64) -> Option<Address> {
+    env.storage().persistent().get(&DataKey::UsageDelegate(id))
+}
+
+pub fn save_usage_delegate(env: &Env, lease: &Lease, delegate: Option<&Address>) {
+    let key = DataKey::UsageDelegate(lease.lease_id);
+    let store = env.storage().persistent();
+    if let Some(address) = delegate {
+        store.set(&key, address);
+        store.extend_ttl(&key, LEDGER_BUMP_THRESHOLD, lease_ttl_extend(env, lease));
+    } else {
+        store.remove(&key);
+    }
+}
+
+// Each bit selects one of 64 children. Eleven levels cover u64 ids, so
+// neither insertion nor removal depends on the number or age of challenges.
+const ROOT_SHIFT: u32 = 60;
+
+pub fn index_challenge(env: &Env, id: u64, mut present: bool) {
+    let store = env.storage().persistent();
+    for shift in (0..=ROOT_SHIFT).step_by(6) {
+        let prefix = (id >> shift) & !63;
+        let key = DataKey::Challenges(shift, prefix << shift);
+        let bit = 1u64 << ((id >> shift) & 63);
+        let old: u64 = store.get(&key).unwrap_or_default();
+        let bits = if present { old | bit } else { old & !bit };
+        present = bits != 0;
+        if present {
+            store.set(&key, &bits);
+            store.extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+        } else {
+            store.remove(&key);
+        }
+    }
+}
+
+/// Visit populated subtrees in order. Charge stale candidates to the same
+/// budget as live ones so a read can never degenerate into an unbounded scan.
+pub fn challenge_page(env: &Env, after: u64, mut limit: u32) -> crate::ChallengePage {
+    let mut page = crate::ChallengePage {
+        lease_ids: Vec::new(env),
+        next: after,
+        done: true,
+    };
+    if let Some(first) = after.checked_add(1) {
+        // Count both index nodes and settlements. Reserve footprint space for
+        // the contract instance, Wasm and caller even on very sparse pages.
+        let mut reads_left = 80;
+        visit_challenges(
+            env,
+            ROOT_SHIFT,
+            0,
+            first,
+            &mut page,
+            &mut limit,
+            &mut reads_left,
+        );
+    }
+    page
+}
+
+fn visit_challenges(
+    env: &Env,
+    shift: u32,
+    prefix: u64,
+    first: u64,
+    page: &mut crate::ChallengePage,
+    remaining: &mut u32,
+    reads_left: &mut u32,
+) {
+    *reads_left -= 1;
+    let key = DataKey::Challenges(shift, prefix);
+    let Some(mut bits) = env.storage().persistent().get::<_, u64>(&key) else {
+        // A missing subtree cannot contain any readable index entries.
+        *remaining -= 1;
+        if shift != ROOT_SHIFT {
+            page.next = prefix | ((1u64 << (shift + 6)) - 1);
+        }
+        return;
+    };
+    bits &= u64::MAX << (first.saturating_sub(prefix) >> shift);
+    while bits != 0 {
+        if *remaining == 0 || *reads_left == 0 {
+            page.done = false;
+            return;
+        }
+        let id = prefix | ((bits.trailing_zeros() as u64) << shift);
+        bits &= bits - 1;
+        if shift != 0 {
+            visit_challenges(env, shift - 6, id, first, page, remaining, reads_left);
+        } else {
+            *remaining -= 1;
+            *reads_left -= 1;
+            page.next = id;
+            if peek_settlement(env, id)
+                .is_some_and(|s| s.state == crate::SettlementState::Challenged)
+            {
+                page.lease_ids.push_back(id);
+            }
+        }
     }
 }

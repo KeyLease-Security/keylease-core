@@ -73,6 +73,11 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_is_paused().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_services().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_leases().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_set_usage_delegate().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_usage_delegate().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_active_services().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_challenged_leases().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_revoke_expired_leases().to_vec(),
     ];
     for xdr in fns {
         entries.push(ScSpecEntry::from_xdr(xdr, Limits::none()).unwrap());
@@ -83,6 +88,8 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
 
     entries
         .push(ScSpecEntry::from_xdr(crate::BundleSettlement::spec_xdr(), Limits::none()).unwrap());
+
+    entries.push(ScSpecEntry::from_xdr(crate::ChallengePage::spec_xdr(), Limits::none()).unwrap());
 
     // Events
     let events: Vec<Vec<u8>> = vec![
@@ -111,6 +118,7 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::events::AdminTransferAccepted::spec_xdr().to_vec(),
         crate::events::EmergencyPaused::spec_xdr().to_vec(),
         crate::events::EmergencyUnpaused::spec_xdr().to_vec(),
+        crate::events::UsageDelegateChanged::spec_xdr().to_vec(),
     ];
     for xdr in events {
         entries.push(ScSpecEntry::from_xdr(xdr, Limits::none()).unwrap());

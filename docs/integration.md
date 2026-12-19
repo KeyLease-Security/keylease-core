@@ -2,11 +2,21 @@
 
 KeyLease has no privileged off-chain service and no bespoke credential format.
 A provider integrates with the Stellar ledger directly: it verifies the lease on
-chain, binds the caller to the lease's consumer using Stellar account
+chain, checks the owner or usage delegate with Stellar account
 authentication, and settles through the contract.
 
 This page describes the supported pattern. Any implementation that follows it is
 compatible with the protocol.
+
+## Sharing access
+
+A consumer can call `set_usage_delegate(consumer, lease_id, Some(address))`
+to let another account present the lease. Passing `None` revokes access.
+Both callers share one quota keyed by lease id. Invalidate cached decisions
+on `usage_delegate_changed` and `lease_transferred`. A transfer removes the
+delegate. A co-signer of `create_lease_for` gains no access by signing.
+Keep the consumer as the refund recipient and the party entitled to dispute
+settlement, even when the delegate made every call.
 
 ## What the credential is
 
@@ -23,7 +33,7 @@ The consumer's identity is its Stellar address (`G…` or `C…`).
 A provider should implement these steps, in order, and fail closed at every one:
 
 1. **Authenticate the caller with Stellar.** Use a challenge–response flow with
-   the consumer's Stellar key; [SEP-10 Stellar Web Authentication][sep10] is the
+   the caller's Stellar key; [SEP-10 Stellar Web Authentication][sep10] is the
    standard way to prove account ownership to an off-chain service. The result is
    a trusted `Address` for the request — not a password.
 2. **Resolve the lease on chain.** Call `get_lease(lease_id)` over Soroban RPC
@@ -37,15 +47,12 @@ A provider should implement these steps, in order, and fail closed at every one:
    that comparison on-chain for you. Reject a settled or expired lease with
    `403`, and reject *before* the request goes upstream — see
    [Reject before you serve](#reject-before-you-serve).
-4. **Check ownership and service binding.** The authenticated address must equal
-   `lease.consumer`; that is what makes a stolen lease id worthless. It is not
-   the whole check: `lease.service_id` must also equal the service this endpoint
-   actually sells. A provider that runs more than one service and skips the
-   second half admits traffic from the wrong pool — and because `settle_lease`
-   resolves the price from `lease.service_id`, it is paid that service's rate
-   for this service's work. `consumer` is mutable: the current owner can call
-   `transfer_lease`, so treat a cached lease as stale when the address no longer
-   matches and re-read it before answering 403.
+4. **Check the presenter and service.** Match the authenticated address to
+   `lease.consumer` or the current `Some(address)` from
+   `get_usage_delegate(lease_id)`. Read both at the same ledger state and
+   reject any mismatch. Recheck before each admission because the owner can
+   revoke access or transfer the lease. Always match `lease.service_id` to
+   the service this endpoint sells.
 5. **Enforce the quota.** Use `max(lease.used_calls, local_counter)` against
    `lease.allocated_calls`; reject with `429` when exhausted, and increment the
    counter only for admitted requests.

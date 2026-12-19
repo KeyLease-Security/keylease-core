@@ -116,14 +116,14 @@ pub use crate::events::{
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
     RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
     ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
-    EVENT_SCHEMA_VERSION,
+    UsageDelegateChanged, EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
-    AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, Lease, LeaseBundle, LeasePage,
-    LeaseQuote, LeaseStatus, PartialSettlement, PendingAdminTransfer, PendingUpgrade,
-    ProviderServicePage, ProviderStats, Service, ServicePage, ServiceStats, Settlement,
-    SettlementFee, SettlementPage, SettlementState, ThresholdUsageAttestation, UsageAttestation,
+    AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage, Lease,
+    LeaseBundle, LeasePage, LeaseQuote, LeaseStatus, PendingAdminTransfer, PendingUpgrade,
+    ProviderServicePage, Service, ServicePage, ServiceStats, Settlement, SettlementFee,
+    SettlementState, ThresholdUsageAttestation, UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -230,11 +230,8 @@ pub const MAX_RATE_PER_CALL: i128 = MAX_LEASE_DEPOSIT;
 /// answer.
 pub const MAX_PAGE_SIZE: u32 = 100;
 
-/// Validity window for a pending early-cancellation request.
-///
-/// A consumer may replace a request after the prior request expires, while a
-/// provider must approve it within this window (it may do so after lease expiry).
-pub const CANCEL_REQUEST_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
+/// Cap the ledger footprint of one atomic consumer refund.
+pub const MAX_REVOKE_BATCH: u32 = 12;
 
 /// Maximum number of Ed25519 public keys permitted in a threshold
 /// [`AttestorSet`], bounding on-chain validation and signature verification.
@@ -1238,6 +1235,40 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
+    /// Grant service access to one presenter, or pass None to revoke access.
+    pub fn set_usage_delegate(
+        env: Env,
+        consumer: Address,
+        lease_id: u64,
+        delegate: Option<Address>,
+    ) -> Result<(), Error> {
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+        let lease = storage::get_lease(&env, lease_id)?;
+        if lease.consumer != consumer {
+            return Err(Error::Unauthorized);
+        }
+        if delegate.is_some() {
+            if lease.settled {
+                return Err(Error::LeaseAlreadySettled);
+            }
+            if env.ledger().timestamp() >= lease.expires_at {
+                return Err(Error::LeaseExpired);
+            }
+        }
+        change_delegate(&env, &lease, delegate);
+        Ok(())
+    }
+
+    /// Read the authorized presenter of a usable lease without extending TTL.
+    pub fn get_usage_delegate(env: Env, lease_id: u64) -> Result<Option<Address>, Error> {
+        let lease = storage::get_lease(&env, lease_id)?;
+        if remaining_calls_for(&lease, env.ledger().timestamp()) == 0 {
+            return Ok(None);
+        }
+        Ok(storage::usage_delegate(&env, lease_id))
+    }
+
     /// Transfer a lease to a new consumer, moving the access right and the
     /// refund path together. Requires the current consumer's auth.
     ///
@@ -1269,6 +1300,9 @@ impl KeyLeaseRegistry {
             return Err(Error::InvalidConsumer);
         }
 
+        if storage::usage_delegate(&env, lease_id).is_some() {
+            change_delegate(&env, &lease, None);
+        }
         let previous = lease.consumer.clone();
         lease.consumer = new_consumer.clone();
         storage::save_lease(&env, &lease);
@@ -1699,6 +1733,7 @@ impl KeyLeaseRegistry {
         settlement.state = SettlementState::Challenged;
         storage::save_settlement(&env, &settlement);
 
+        storage::index_challenge(&env, lease_id, true);
         LeaseChallenged {
             schema_version: EVENT_SCHEMA_VERSION,
             lease_id,
@@ -1735,6 +1770,7 @@ impl KeyLeaseRegistry {
         settlement.state = SettlementState::Pending;
         storage::save_settlement(&env, &settlement);
 
+        storage::index_challenge(&env, lease_id, false);
         LeaseChallengeCancelled {
             schema_version: EVENT_SCHEMA_VERSION,
             lease_id,
@@ -1784,6 +1820,7 @@ impl KeyLeaseRegistry {
             (settlement.payout, settlement.refund, stored_fee.as_ref())
         };
 
+        storage::index_challenge(&env, lease_id, false);
         LeaseChallengeResolved {
             schema_version: EVENT_SCHEMA_VERSION,
             lease_id,
@@ -1806,65 +1843,16 @@ impl KeyLeaseRegistry {
     /// settlement, and `used_calls` stays `0` because the provider earned
     /// nothing. Revocation leaves the service's revenue totals untouched.
     pub fn revoke_expired_lease(env: Env, consumer: Address, lease_id: u64) -> Result<(), Error> {
-        consumer.require_auth();
-        storage::check_schema(&env)?;
+        revoke_batch(&env, consumer, soroban_sdk::vec![&env, lease_id])
+    }
 
-        let mut lease = storage::get_lease(&env, lease_id)?;
-        if lease.consumer != consumer {
-            return Err(Error::Unauthorized);
-        }
-        if lease.settled {
-            return Err(Error::LeaseAlreadySettled);
-        }
-
-        let now = env.ledger().timestamp();
-        if now < lease.expires_at {
-            return Err(Error::LeaseNotExpired);
-        }
-
-        let revoke_at = lease
-            .expires_at
-            .checked_add(SETTLE_GRACE_PERIOD_SECS)
-            .ok_or(Error::Overflow)?;
-        if now < revoke_at {
-            return Err(Error::RevokeWindowNotElapsed);
-        }
-
-        let refund = lease.locked_deposit;
-
-        // checks-effects-interactions: mark the lease settled before the refund
-        // transfer so a re-entrant token cannot reclaim twice.
-        lease.settled = true;
-        storage::save_lease(&env, &lease);
-        // The marker is what lets `lease_status` report `Revoked` rather than
-        // the generic `Settled`. It is persisted with the lease and before the
-        // refund, and it never counts toward the service's revenue: a revoked
-        // lease paid the provider nothing.
-        storage::mark_lease_revoked(&env, &lease);
-
-        // A pending early-cancellation request is moot once the lease is revoked.
-        storage::remove_cancel_request(&env, lease.lease_id);
-
-        if refund > 0 {
-            let token_addr = storage::get_token(&env).ok_or(Error::TokenNotSet)?;
-            transfer_exact(
-                &env,
-                &token_addr,
-                &env.current_contract_address(),
-                &consumer,
-                &refund,
-            )?;
-        }
-
-        LeaseRevoked {
-            lease_id,
-            schema_version: EVENT_SCHEMA_VERSION,
-            consumer,
-            refund,
-        }
-        .publish(&env);
-
-        Ok(())
+    /// Revoke 1 to 12 distinct expired leases and refund their owner atomically.
+    pub fn revoke_expired_leases(
+        env: Env,
+        consumer: Address,
+        lease_ids: soroban_sdk::Vec<u64>,
+    ) -> Result<(), Error> {
+        revoke_batch(&env, consumer, lease_ids)
     }
 
     // -----------------------------------------------------------------------
@@ -2242,7 +2230,23 @@ impl KeyLeaseRegistry {
         if limit == 0 || limit > MAX_PAGE_SIZE {
             return Err(Error::InvalidLimit);
         }
-        Ok(storage::services_page(&env, start, limit))
+        Ok(storage::services_page(&env, start, limit, false))
+    }
+
+    /// Read active services from a bounded range, passing next_start as after.
+    pub fn get_active_services(env: Env, after: u64, limit: u32) -> Result<ServicePage, Error> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        Ok(storage::services_page(&env, after, limit, true))
+    }
+
+    /// List open challenges by ascending lease id, strictly after the cursor.
+    pub fn get_challenged_leases(env: Env, after: u64, limit: u32) -> Result<ChallengePage, Error> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        Ok(storage::challenge_page(&env, after, limit))
     }
 
     /// One bounded page of the lease record, ascending by id.
@@ -2652,6 +2656,92 @@ fn transfer_exact(
 
     if client.balance(from) != expected_from || client.balance(to) != expected_to {
         return Err(Error::InvalidTokenBehavior);
+    }
+    Ok(())
+}
+
+fn change_delegate(env: &Env, lease: &Lease, delegate: Option<Address>) {
+    storage::save_usage_delegate(env, lease, delegate.as_ref());
+    UsageDelegateChanged {
+        schema_version: EVENT_SCHEMA_VERSION,
+        lease_id: lease.lease_id,
+        consumer: lease.consumer.clone(),
+        delegate,
+    }
+    .publish(env);
+}
+
+fn refundable_lease(env: &Env, consumer: &Address, lease_id: u64) -> Result<Lease, Error> {
+    let lease = storage::get_lease(env, lease_id)?;
+    if lease.consumer != *consumer {
+        return Err(Error::Unauthorized);
+    }
+    if lease.settled {
+        return Err(Error::LeaseAlreadySettled);
+    }
+
+    let now = env.ledger().timestamp();
+    if now < lease.expires_at {
+        return Err(Error::LeaseNotExpired);
+    }
+
+    let revoke_at = lease
+        .expires_at
+        .checked_add(SETTLE_GRACE_PERIOD_SECS)
+        .ok_or(Error::Overflow)?;
+    if now < revoke_at {
+        return Err(Error::RevokeWindowNotElapsed);
+    }
+
+    Ok(lease)
+}
+
+fn revoke_batch(env: &Env, consumer: Address, ids: soroban_sdk::Vec<u64>) -> Result<(), Error> {
+    consumer.require_auth();
+    storage::check_schema(env)?;
+    if ids.is_empty() || ids.len() > MAX_REVOKE_BATCH {
+        return Err(Error::InvalidBatchSize);
+    }
+
+    // Validate the entire request before the first ledger write or token call.
+    let mut leases = soroban_sdk::Vec::new(env);
+    let mut total = 0i128;
+    for (index, id) in ids.iter().enumerate() {
+        if ids.first_index_of(id) != Some(index as u32) {
+            return Err(Error::DuplicateLeaseId);
+        }
+        let lease = refundable_lease(env, &consumer, id)?;
+        total = total
+            .checked_add(lease.locked_deposit)
+            .ok_or(Error::Overflow)?;
+        leases.push_back(lease);
+    }
+
+    // Close every lease before interacting with the token, even for a batch.
+    for mut lease in leases.iter() {
+        lease.settled = true;
+        storage::save_lease(env, &lease);
+        storage::mark_lease_revoked(env, &lease);
+        storage::remove_cancel_request(env, lease.lease_id);
+    }
+    if total > 0 {
+        let token = storage::get_token(env).ok_or(Error::TokenNotSet)?;
+        transfer_exact(
+            env,
+            &token,
+            &env.current_contract_address(),
+            &consumer,
+            &total,
+        )?;
+    }
+    for lease in leases.iter() {
+        LeaseRevoked {
+            lease_id: lease.lease_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            consumer: consumer.clone(),
+            refund: lease.locked_deposit,
+        }
+        .publish(env);
     }
     Ok(())
 }

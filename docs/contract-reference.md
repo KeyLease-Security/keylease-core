@@ -466,6 +466,11 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `is_paused` | `() -> bool` | Query whether the registry is currently paused by admin emergency action. |
 | `get_services` | `(start: u64, limit: u32) -> Result<ServicePage, Error>` | One bounded page of the service catalogue, ascending by id. |
 | `get_leases` | `(start: u64, limit: u32) -> Result<LeasePage, Error>` | One bounded page of the lease record, ascending by id. |
+| `set_usage_delegate` | `(consumer: Address, lease_id: u64, delegate: Option<Address>) -> Result<(), Error>` | Grant service access to one presenter, or pass None to revoke access. |
+| `get_usage_delegate` | `(lease_id: u64) -> Result<Option<Address>, Error>` | Read the authorized presenter of a usable lease without extending TTL. |
+| `get_active_services` | `(after: u64, limit: u32) -> Result<ServicePage, Error>` | Read active services from a bounded range, passing next_start as after. |
+| `get_challenged_leases` | `(after: u64, limit: u32) -> Result<ChallengePage, Error>` | List open challenges by ascending lease id, strictly after the cursor. |
+| `revoke_expired_leases` | `(consumer: Address, lease_ids: Vec<u64>) -> Result<(), Error>` | Revoke 1 to 12 distinct expired leases and refund their owner atomically. |
 <!-- END ABI_FUNCTIONS -->
 
 ---
@@ -722,10 +727,10 @@ active flag, or transfer a lease deposit.
 | Emergency control | `pause`, `unpause` | None. | None |
 | Registry and upgrade administration | `init`, `set_token`, `set_protocol_fee`, `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`, `propose_admin`, `cancel_admin_transfer`, `accept_admin` | None. | None |
 | Service changes | `update_service`, `set_service_attestor` | None. | None |
-| Lease requests and records | `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `transfer_lease`, `settle_lease`, `settle_lease_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
-| Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
+| Lease requests and records | `set_usage_delegate`, `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `transfer_lease`, `settle_lease`, `settle_lease_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
+| Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease`, `revoke_expired_leases` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
 | Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
-| Read-only views | `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
+| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
 
 All unblocked entry points still enforce their ordinary authorization,
 preconditions, schema checks, and errors. In particular, the admin can still
@@ -1078,6 +1083,20 @@ employer, a treasury, or a build system paying for a team member).
   against the lease, and the **consumer** owns the refund path, including for a
   lease they never paid the fee for.
 
+### `set_usage_delegate`
+
+The current consumer authenticates and supplies a lease id and
+`Some(address)` to grant or replace access on a live lease, or `None` to
+clear it. Each change emits `usage_delegate_changed`. A transfer clears the
+delegate before ownership changes. The delegate cannot transfer, cancel,
+settle, dispute or collect funds by virtue of this grant.
+
+Providers must authenticate the presenter and compare the address with
+the current consumer or `get_usage_delegate(lease_id)` at the same ledger.
+Check the service, expiry, settlement and shared quota on every request.
+The view returns `None` for an unusable lease and `LeaseNotFound` for an
+unknown id. See [Sharing access](integration.md#sharing-access).
+
 ### `transfer_lease`
 
 ```rust
@@ -1307,6 +1326,16 @@ Decide an active challenge. Admin only.
   funds elsewhere. An upheld challenge pays no revenue and no fee, so nothing is
   added to `ServiceStats`.
 
+### `revoke_expired_leases`
+
+Supply the authenticated consumer and 1–12 distinct lease ids. Empty and
+oversized lists raise `InvalidBatchSize`. Repeated ids raise
+`DuplicateLeaseId`. Each lease must belong to the consumer, be unsettled,
+and have passed the same expiry plus 24-hour grace period as a single
+revocation. Validation precedes all writes. The registry marks all leases
+revoked, transfers the checked sum once and emits `lease_revoked` for each
+id in input order. Any failure rolls back the entire call.
+
 ### `revoke_expired_lease`
 
 ```rust
@@ -1487,8 +1516,24 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `get_settlement` | `(env, lease_id: u64) -> Result<Settlement, Error>` | the `Settlement`, else `SettlementNotFound` |
 | `is_paused` | `(env) -> bool` | `true` while admin emergency pause blocks new commitments; absent flag reads `false` |
 | `service_stats` | `(env, service_id: u64) -> Result<ServiceStats, Error>` | cumulative settled leases / calls / payout, else `ServiceNotFound` |
+| `get_usage_delegate` | `(env, lease_id: u64) -> Result<Option<Address>, Error>` | current presenter, if any |
+| `get_challenged_leases` | `(env, after: u64, limit: u32) -> Result<ChallengePage, Error>` | open challenges in ascending order |
+| `get_active_services` | `(env, after: u64, limit: u32) -> Result<ServicePage, Error>` | active services only |
 | `get_services` | `(env, start: u64, limit: u32) -> Result<ServicePage, Error>` | up to `limit` services, ascending from `start` |
 | `get_leases` | `(env, start: u64, limit: u32) -> Result<LeasePage, Error>` | up to `limit` leases, ascending from `start` |
+
+### Paging active services and challenges
+
+Start both views at zero with a limit from 1 to 100. Stop only at `done`.
+
+- `get_active_services` examines up to `limit` consecutive ids from the
+  same inclusive start as `get_services`. Pass `next_start` as `after`
+  even if the whole range was inactive or missing.
+- `get_challenged_leases` examines up to `limit` indexed candidates strictly
+  after the cursor. Read `lease_ids` and resume with `next`. Cancellation
+  and resolution remove ids. Missing or closed settlements consume a slot
+  and are omitted without writing to storage. A page may end early after
+  80 index and settlement reads to stay within the transaction footprint.
 
 ### Read-only views and storage TTL
 
@@ -1506,6 +1551,9 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `lease_count` | `LeaseCount` (instance) | no |
 | `get_service` | `Service(u64)` (persistent) | no |
 | `services_for_provider` | `ProviderServices(Address)` plus each `Service(u64)` it lists | no |
+| `get_usage_delegate` | lease and delegate | no |
+| `get_challenged_leases` | challenge index and settlements | no |
+| `get_active_services` | services in range | no |
 | `get_services` | `Service(u64)` entries in range | no |
 | `get_lease` | `Lease(u64)` (persistent) | no |
 | `get_leases` | `Lease(u64)` entries in range | no |
@@ -1610,6 +1658,7 @@ because topics are positional and indexers filter on them.
 | `admin_transfer_accepted` | — | `schema_version`, `previous_admin`, `new_admin` |
 | `emergency_paused` | — | `schema_version`, `admin` |
 | `emergency_unpaused` | — | `schema_version`, `admin` |
+| `usage_delegate_changed` | `lease_id` | `schema_version`, `consumer`, `delegate` |
 <!-- END ABI_EVENTS -->
 
 Additional lifecycle events emitted by `contracts/registry/src/events.rs` (not yet
@@ -1752,7 +1801,8 @@ the same reason.
 `created_at` was appended to `Lease` after the type had already been published,
 so a lease written by an earlier release is stored without it. `get_lease` reads
 such an entry through a legacy shape and reports `created_at = 0`, meaning the
-creation time is unknown; everything else about the lease is unchanged, so it can still be settled or revoked, and the next write stores the current shape.
+creation time is unknown. The lease can still be settled or revoked, and the
+next write stores the current shape.
 
 ### Signed message format
 
@@ -1811,6 +1861,8 @@ pub enum DataKey {
     FeeRecipient,              // instance: optional fee recipient
     SettlementFee(u64),        // persistent: fee locked into a proposal
     ServiceAttestorSet(u64),   // persistent: optional M-of-N threshold attestor set
+    UsageDelegate(u64),        // persistent: presenter, lease TTL at grant
+    Challenges(u32, u64),      // persistent: bitmap level and prefix, settlement TTL on write
 }
 ```
 
@@ -2012,7 +2064,8 @@ table together.
 | 51 | `DuplicateAttestorSignature` | More than one signature from the same attestor key was supplied. |
 | 52 | `UnknownAttestor` | A signature's signer public key is not in the service's attestor set. |
 | 53 | `InvalidAttestorOrder` | Signatures are not in strictly ascending lexicographical order by signer. |
-| 54 | `CancellationExpired` | A pending early-cancellation request has passed its validity window. |
+| 54 | `InvalidBatchSize` | No lease ids supplied or more than MAX_REVOKE_BATCH. |
+| 55 | `DuplicateLeaseId` | A refund batch contains a repeated id. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI

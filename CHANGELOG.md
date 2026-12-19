@@ -10,6 +10,9 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
 
 ### Added
 
+- Revocable usage delegates, atomic refunds for up to 12 expired leases,
+  and bounded views of active services and challenged settlements.
+
 - Time-locked Wasm upgrades: `propose_upgrade`, `execute_upgrade` and
   `cancel_upgrade`, with a 24-hour on-ledger delay and a `get_pending_upgrade`
   view. The `upgrade_proposed` and `contract_upgraded` events report the Wasm

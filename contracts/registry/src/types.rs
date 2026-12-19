@@ -450,3 +450,15 @@ pub struct PendingAdminTransfer {
     /// Ledger timestamp from which the proposal can no longer be accepted.
     pub expires_at: u64,
 }
+
+/// Open challenges, ordered by lease id.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengePage {
+    /// Challenged ids that still have a live settlement.
+    pub lease_ids: Vec<u64>,
+    /// Last index candidate examined. Pass back as `after`.
+    pub next: u64,
+    /// No candidates remain beyond this page.
+    pub done: bool,
+}

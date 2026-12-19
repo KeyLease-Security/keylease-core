@@ -105,6 +105,8 @@ def fmt_type(t):
         return f"BytesN<{t['bytes_n']['n']}>"
     if "option" in t:
         return f"Option<{fmt_type(t['option']['value_type'])}>"
+    if "vec" in t:
+        return f"Vec<{fmt_type(t['vec']['element_type'])}>"
     if "udt" in t:
         return t["udt"]["name"]
     if "result" in t:
