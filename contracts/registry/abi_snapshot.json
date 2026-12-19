@@ -718,7 +718,7 @@
   },
   {
     "function_v0": {
-      "doc": "Settle a lease using a signed usage attestation. Requires provider auth.\\n\\nThe attestation must be signed by the service's registered attestor over\\n[`usage_attestation_message`], and it must name this lease, this service\\nand this exact `verified_calls` (`AttestationMismatch`, `AttestationStale`\\notherwise). Verification happens before any state changes or token\\ntransfers, so a rejected attestation costs the caller nothing but the fee.\\n\\nEvery non-attestation rule of [`KeyLeaseRegistry::settle_lease`] still applies: the\\nlease must be settleable, the caller must own the service, and the lease\\ncan only be settled once. A service with no attestor configured is\\nrejected with `AttestorNotConfigured` rather than treated as\\nattested \\xe2\\x80\\x94 there would be no key to check the signature against.",
+      "doc": "",
       "name": "settle_lease_attested",
       "inputs": [
         {
@@ -2783,6 +2783,11 @@
           "doc": "The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`.",
           "name": "FeeTooHigh",
           "value": 46
+        },
+        {
+          "doc": "A pending early-cancellation request has passed its validity window.",
+          "name": "CancellationExpired",
+          "value": 54
         },
         {
           "doc": "A non-zero protocol fee requires a configured recipient.",

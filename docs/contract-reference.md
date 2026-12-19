@@ -2012,6 +2012,7 @@ table together.
 | 51 | `DuplicateAttestorSignature` | More than one signature from the same attestor key was supplied. |
 | 52 | `UnknownAttestor` | A signature's signer public key is not in the service's attestor set. |
 | 53 | `InvalidAttestorOrder` | Signatures are not in strictly ascending lexicographical order by signer. |
+| 54 | `CancellationExpired` | A pending early-cancellation request has passed its validity window. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI
