@@ -18,8 +18,8 @@ use crate::events::{
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
-    RegistryInitialized, SchemaMigrated, ServiceAttestorsSet, ServiceRateUpdated,
-    ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
+    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
+    ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
     EVENT_SCHEMA_VERSION,
 };
 use crate::storage::{
@@ -34,9 +34,9 @@ use crate::types::{
 };
 use crate::{
     usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
-    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS, CHALLENGE_WINDOW_SECS,
-    MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE,
-    MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS, ATTESTATION_MESSAGE_LEN,
+    CHALLENGE_WINDOW_SECS, MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
+    MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
@@ -65,7 +65,28 @@ fn test_usage_attestation_message_matches_documented_canonical_vector() {
     expected.extend_from_slice(&[10, 11, 12, 13]);
     expected.extend_from_slice(&[17, 18, 19, 20, 21, 22, 23, 24]);
     assert_eq!(message, Bytes::from_slice(&env, &expected));
-    assert_eq!(message.len(), 57);
+    assert_eq!(message.len() as usize, ATTESTATION_MESSAGE_LEN);
+    assert_eq!(ATTESTATION_MESSAGE_LEN, 57);
+}
+
+#[test]
+fn test_usage_attestation_message_pins_zero_and_max_width_big_endian() {
+    let env = Env::default();
+    assert_eq!(ATTESTATION_MESSAGE_LEN, 57);
+
+    // All-zero fields still take their full fixed width, in big-endian order.
+    let zero = usage_attestation_message(&env, 0, 0, 0, 0);
+    let mut expected_zero = std::vec::Vec::from(&b"keylease/usage-attestation/v1"[..]);
+    expected_zero.extend_from_slice(&[0u8; 8 + 8 + 4 + 8]);
+    assert_eq!(zero, Bytes::from_slice(&env, &expected_zero));
+    assert_eq!(zero.len() as usize, ATTESTATION_MESSAGE_LEN);
+
+    // Maximum-width fields are all 0xff, so no width or sign bit is lost.
+    let max = usage_attestation_message(&env, u64::MAX, u64::MAX, u32::MAX, u64::MAX);
+    let mut expected_max = std::vec::Vec::from(&b"keylease/usage-attestation/v1"[..]);
+    expected_max.extend_from_slice(&[0xffu8; 8 + 8 + 4 + 8]);
+    assert_eq!(max, Bytes::from_slice(&env, &expected_max));
+    assert_eq!(max.len() as usize, ATTESTATION_MESSAGE_LEN);
 }
 
 // ---------------------------------------------------------------------------
@@ -7255,6 +7276,68 @@ fn test_admin_transfer_moves_every_admin_right() {
 }
 
 #[test]
+fn test_accepted_admin_holds_pause_and_protocol_fee_rights() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let escrow_before = ctx.token.balance(&ctx.registry_id());
+    let provider_before = ctx.token.balance(&ctx.provider);
+    let consumer_before = ctx.token.balance(&ctx.consumer);
+    let new_admin = Address::generate(&env);
+    let third_party = Address::generate(&env);
+    let fee_recipient = Address::generate(&env);
+
+    ctx.registry.propose_admin(&ctx.admin, &new_admin);
+    ctx.registry.accept_admin(&new_admin);
+    assert_eq!(ctx.registry.get_admin(), new_admin);
+
+    // The previous admin and a third party are locked out of every right that
+    // changed hands with the transfer.
+    for caller in [&ctx.admin, &third_party] {
+        assert_eq!(ctx.registry.try_pause(caller), Err(Ok(Error::Unauthorized)));
+        assert_eq!(
+            ctx.registry.try_unpause(caller),
+            Err(Ok(Error::Unauthorized))
+        );
+        assert_eq!(
+            ctx.registry
+                .try_set_protocol_fee(caller, &250, &Some(fee_recipient.clone())),
+            Err(Ok(Error::Unauthorized))
+        );
+    }
+    assert!(!ctx.registry.is_paused());
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
+
+    // The accepted admin can pause, unpause and configure the protocol fee.
+    ctx.registry.pause(&new_admin);
+    assert!(ctx.registry.is_paused());
+    ctx.registry.unpause(&new_admin);
+    assert!(!ctx.registry.is_paused());
+    ctx.registry
+        .set_protocol_fee(&new_admin, &250, &Some(fee_recipient.clone()));
+    assert_eq!(
+        ctx.registry.get_protocol_fee(),
+        (250, Some(fee_recipient.clone()))
+    );
+
+    // The outgoing admin stays locked out after the new admin configures it.
+    assert_eq!(
+        ctx.registry.try_set_protocol_fee(&ctx.admin, &0, &None),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(ctx.registry.get_protocol_fee(), (250, Some(fee_recipient)));
+
+    // The admin transfer itself moved no escrow.
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), escrow_before);
+    assert_eq!(ctx.token.balance(&ctx.provider), provider_before);
+    assert_eq!(ctx.token.balance(&ctx.consumer), consumer_before);
+    assert_eq!(ctx.registry.locked_balance(&lease_id), 10 * RATE);
+}
+
+#[test]
 fn test_propose_admin_is_admin_only() {
     let env = Env::default();
     let ctx = setup(&env);
@@ -10087,4 +10170,228 @@ fn test_attestor_rotation_invalidates_previous_attestor() {
     ctx.registry.settle_lease(&ctx.provider, &third, &3);
     assert!(ctx.registry.get_lease(&third).settled);
     assert_eq!(ctx.registry.get_lease(&third).used_calls, 3);
+}
+
+// ---------------------------------------------------------------------------
+// set_service_attestor authorization, events and error paths (#254)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_set_service_attestor_rejects_non_provider_and_unknown_service_without_event() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let outsider = Address::generate(&env);
+    let key = attestor_key(&env, &ATTESTOR_A);
+
+    // A caller that is not the service's provider gets Unauthorized and no event.
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&outsider, &service_id, &key),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+
+    // The provider of one service cannot set another provider's attestor.
+    let other_service =
+        ctx.registry
+            .register_service(&Address::generate(&env), &RATE, &endpoint_hash(&env));
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&ctx.provider, &other_service, &key),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&other_service), None);
+
+    // An unknown service fails with ServiceNotFound and emits nothing.
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&ctx.provider, &(service_id + 10), &key),
+        Err(Ok(Error::ServiceNotFound))
+    );
+    assert!(env.events().all().events().is_empty());
+}
+
+#[test]
+fn test_set_service_attestor_emits_event_on_set_rotate_and_clear() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let key_a = attestor_key(&env, &ATTESTOR_A);
+    let key_b = attestor_key(&env, &ATTESTOR_B);
+
+    // Setting a key announces it with service_attestor_set.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &key_a);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceAttestorSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            attestor: key_a.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), key_a);
+
+    // Rotating announces the new key.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &key_b);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceAttestorSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            attestor: key_b.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), key_b);
+
+    // Clearing announces an absent attestor and removes the requirement.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &None);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceAttestorSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            attestor: None,
+        },
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end attested settlement (#266)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_attested_settlement_matches_plain_settlement_payout_fee_and_refund() {
+    let seed = [42u8; 32];
+    let calls = 6u32;
+
+    // --- Attested settlement with a real Ed25519 signature ---
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let fee_recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(fee_recipient.clone()));
+
+    // Generate the attestor's Ed25519 key pair and register its public key.
+    let public_key_bytes = test_ed25519::pubkey_from_seed(&seed);
+    let public_key = BytesN::from_array(&env, &public_key_bytes);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &Some(public_key));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = env.ledger().timestamp() + 100;
+
+    // Build the canonical message and sign its raw bytes with Ed25519.
+    let message = usage_attestation_message(&env, lease_id, service_id, calls, valid_until);
+    let len = message.len() as usize;
+    let mut buf = [0u8; 128];
+    message.copy_into_slice(&mut buf[..len]);
+    let (signer, signature) = test_ed25519::sign(&seed, &buf[..len]);
+    assert_eq!(signer, public_key_bytes);
+    let attestation = UsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: calls,
+        valid_until,
+        signature: BytesN::from_array(&env, &signature),
+    };
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &lease_id, &calls, &attestation);
+
+    // The lease settles and the proposal splits escrow like a plain settlement.
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+    let attested = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(attested.verified_calls, calls);
+    assert_eq!(attested.payout, 585);
+    assert_eq!(attested.refund, 400);
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+    let attested_split = (
+        ctx.token.balance(&ctx.provider),
+        ctx.token.balance(&fee_recipient),
+        ctx.token.balance(&ctx.consumer),
+    );
+    assert_eq!(attested_split, (585, 15, FUNDING - 600));
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+
+    // --- Plain settlement with identical inputs ---
+    let env_plain = Env::default();
+    env_plain.ledger().set_timestamp(1_000);
+    let (ctx_plain, service_plain) = setup_with_service(&env_plain);
+    let fee_recipient_plain = Address::generate(&env_plain);
+    ctx_plain
+        .registry
+        .set_protocol_fee(&ctx_plain.admin, &250, &Some(fee_recipient_plain.clone()));
+    let lease_plain =
+        ctx_plain
+            .registry
+            .create_lease(&ctx_plain.consumer, &service_plain, &10, &3_600);
+    env_plain.ledger().set_timestamp(1_000 + 3_600);
+    ctx_plain
+        .registry
+        .settle_lease(&ctx_plain.provider, &lease_plain, &calls);
+    let plain = ctx_plain.registry.get_settlement(&lease_plain);
+    finalize_after_challenge_window(&env_plain, &ctx_plain, &lease_plain);
+    let plain_split = (
+        ctx_plain.token.balance(&ctx_plain.provider),
+        ctx_plain.token.balance(&fee_recipient_plain),
+        ctx_plain.token.balance(&ctx_plain.consumer),
+    );
+
+    assert_eq!(attested.payout, plain.payout);
+    assert_eq!(attested.refund, plain.refund);
+    assert_eq!(attested_split, plain_split);
+}
+
+#[test]
+fn test_attested_settlement_rejects_missing_attestor_and_plain_settlement_when_attested() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+
+    // A service with no attestor rejects the attested entry point.
+    let unattested_attempt = UsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 5,
+        valid_until: env.ledger().timestamp(),
+        signature: BytesN::from_array(&env, &[0u8; 64]),
+    };
+    let before = settle_state(&ctx, lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_settle_lease_attested(&ctx.provider, &lease_id, &5, &unattested_attempt),
+        Err(Ok(Error::AttestorNotConfigured))
+    );
+    assert_eq!(settle_state(&ctx, lease_id), before);
+    assert!(env.events().all().events().is_empty());
+
+    // Once the service has an attestor, plain settle_lease is refused.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &attestor_key(&env, &ATTESTOR_A));
+    let before = settle_state(&ctx, lease_id);
+    assert_eq!(
+        ctx.registry.try_settle_lease(&ctx.provider, &lease_id, &5),
+        Err(Ok(Error::AttestationRequired))
+    );
+    assert_eq!(settle_state(&ctx, lease_id), before);
+    assert!(env.events().all().events().is_empty());
 }

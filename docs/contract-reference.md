@@ -1683,8 +1683,34 @@ the same reason.
 `created_at` was appended to `Lease` after the type had already been published,
 so a lease written by an earlier release is stored without it. `get_lease` reads
 such an entry through a legacy shape and reports `created_at = 0`, meaning the
-creation time is unknown; everything else about the lease is unchanged, so it
-can still be settled or revoked, and the next write stores the current shape.
+creation time is unknown; everything else about the lease is unchanged, so it can still be settled or revoked, and the next write stores the current shape.
+
+### Signed message format
+
+`usage_attestation_message` returns the exact bytes an attestor signs with
+Ed25519 (no pre-hashing). `ATTESTATION_MESSAGE_LEN` is
+`ATTESTATION_DOMAIN.len() + 8 + 8 + 4 + 8 = 57`:
+
+```text
+b"keylease/usage-attestation/v1" || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)
+```
+
+Every integer is fixed-width big-endian: zero and maximum-width values keep the
+same length and position.
+
+Pinned vector for `lease_id = 1`, `service_id = 0x0102030405060708`,
+`verified_calls = 0x0a0b0c0d` and `valid_until = 0x1112131415161718`:
+
+```text
+keylease/usage-attestation/v1   29 bytes of ASCII domain separator
+00 00 00 00 00 00 00 01         lease_id        (u64, big-endian)
+01 02 03 04 05 06 07 08         service_id      (u64, big-endian)
+0a 0b 0c 0d                     verified_calls  (u32, big-endian)
+11 12 13 14 15 16 17 18         valid_until     (u64, big-endian)
+```
+
+The test `test_usage_attestation_message_matches_documented_canonical_vector`
+pins these 57 bytes.
 
 ## Storage layout
 
