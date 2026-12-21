@@ -90,6 +90,35 @@ entry) cost ~20 XLM, a following 10-call lease cost ~5.6 XLM, and settlement is
 a few thousand stroops. Mainnet rent parameters differ; size allotments against
 real fees before quoting per-call prices.
 
+## Archival and retention expectations
+
+The on-chain record is not permanent. Lease and settlement entries have a
+bounded lifetime, and a public RPC serves `getEvents` only for a rolling window
+of ledgers (about seven days on Testnet). A provider or indexer must keep its
+own copy of anything it needs later.
+
+- **Persist locally:** active leases, settled ids, settlements awaiting
+  finalisation, service definitions and the latest processed ledger. See
+  [Integration - Archival and retention expectations](integration.md#archival-and-retention-expectations).
+- **What can disappear:** lease entries after their term plus the grace window,
+  settlements and service stats after about 30 days, and every event older than
+  the RPC window.
+- **Checkpointing:** persist `last_indexed_ledger` atomically after every poll
+  and resume from `last_indexed_ledger + 1`. If the cursor has fallen behind
+  `oldestLedger`, rebuild from `service_count` and `lease_count` and the read
+  views, then continue from `oldestLedger`.
+
+```bash
+# Read the window the endpoint is currently serving.
+stellar events --id $REGISTRY --network testnet --start-ledger 1 --limit 1
+
+# Keep a lease readable while it is only being read.
+stellar contract invoke --id $REGISTRY --source-account indexer --network testnet   -- bump_lease --lease_id 1
+
+# Keep a service readable.
+stellar contract invoke --id $REGISTRY --source-account indexer --network testnet   -- bump_service --service_id 1
+```
+
 ## Mainnet
 
 | Field | Value |

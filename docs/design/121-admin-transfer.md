@@ -1,9 +1,6 @@
 # Design note — Two-step admin transfer (#121)
 
-> **Status:** Proposed — **awaiting maintainer approval**. Per
-> [CONTRIBUTING](https://github.com/KeyLease-Security/keylease-core/blob/main/CONTRIBUTING.md),
-> a maintainer must approve this design; the accompanying PR implements it so
-> the review can happen against working code and tests.
+> **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 >
 > **Issue:** [#121 — Make admin transfer a two-step, accept-based operation](https://github.com/KeyLease-Security/keylease-core/issues/121)
 > **Touches:** `lib.rs`, `storage.rs`, `types.rs`, `events.rs`, `errors.rs`

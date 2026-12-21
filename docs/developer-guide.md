@@ -81,7 +81,7 @@ It covers argument parsing, the mainnet guard, `--dry-run` plans and the
 | `contracts/registry/src/errors.rs` | Stable `Error` codes (never reuse a number). |
 | `contracts/registry/src/test.rs` | Lifecycle, SAC, events, upgrade and re-entrancy tests. |
 | `contracts/mock_token/` | Test/sandbox SEP-41 token. |
-| `scripts/deploy-testnet.sh` | Sequential testnet deploy and upgrade. |
+| `scripts/deploy-testnet.sh` | Sequential testnet deploy. Upgrades use `scripts/upgrade.sh`. |
 | `scripts/sandbox-local.sh` | Local-network sandbox: deploy, write `.env.sandbox`, tear down. |
 | `scripts/check-no-std.sh` | Checks the release Wasm is built without `std` and crates forbid `unsafe`. |
 | `scripts/check-release.sh` | Verifies version, release notes, changelog, clean tree, and optional Wasm checksums before tagging. |

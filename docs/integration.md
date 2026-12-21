@@ -67,7 +67,7 @@ A provider should implement these steps, in order, and fail closed at every one:
    lease running).
 
 Step 5's local counter is an optimisation, not the source of truth. On-chain
-`allocated_calls × rate_per_call` bounds what the provider can ever be paid, so a
+`allocated_calls x rate_per_call` bounds what the provider can ever be paid, so a
 tampered counter can only make the provider charge **less**. It can never
 over-charge the consumer.
 
@@ -693,6 +693,115 @@ request, `lease_settlement_proposed` and `lease_challenged` record pending and
 disputed state without marking funds finalized, and `lease_settled`,
 `lease_cancelled`, and `lease_revoked` close the lease and record final payouts
 and refunds.
+
+## Archival and retention expectations
+
+Lease, settlement and event history are not permanent. Every entry has a
+bounded lifetime on the ledger, and the RPC only serves a rolling window of
+ledgers. A provider or indexer that assumes the chain remembers everything
+will silently lose state. This section states what must be kept locally, what
+can disappear, and how to rebuild.
+
+### TTL horizons by entry type
+
+The horizons below are the same as the storage table in
+[Architecture](architecture.md#storage). They are the maximum time an entry
+stays readable without another state-changing call.
+
+| Entry | Storage | Lifetime | Who keeps it alive |
+| --- | --- | --- | --- |
+| `Admin`, `Token`, `SchemaVersion`, counters | instance | about 30 days, extended on every state change | any mutating call |
+| `Service(u64)` | persistent | about 30 days | `register_service`, `set_service_active`, `bump_service` |
+| `Lease(u64)` | persistent | remaining term plus the 24-hour grace window and a one-day read buffer | `create_lease`, `settle_lease`, `revoke_expired_lease`, `bump_lease` |
+| `Settlement(u64)` | persistent | about 30 days | written by `settle_lease`, read to the same horizon |
+| `ServiceStats(u64)` | persistent | about 30 days | extended only on settlement |
+| `LeaseRevoked(u64)` | persistent | same horizon as its lease | written when a consumer reclaims |
+| `CancelRequest(u64)` | persistent | about 30 days | removed on withdraw, reject or approve |
+
+Reading a value never extends its lifetime. `get_lease`, `get_service`,
+`get_settlement` and the other views are pure: they cost instructions and no
+rent. If state must stay alive while it is only being read, call `bump_lease`
+or `bump_service`; those entry points are permissionless and only lengthen a
+lifetime, never shorten it. `bump_lease` rejects a settled lease, so a finished
+lease cannot be kept alive to grief anyone.
+
+### RPC event-window limitation
+
+A public Soroban RPC endpoint serves `getEvents` only for a rolling window of
+ledgers. The window is stated in every response as `oldestLedger` and
+`latestLedger` with their close times, so an indexer can read it instead of
+guessing. On the public Testnet RPC that window is about seven days at five
+seconds a ledger. A `stellar events --start-ledger` call older than
+`oldestLedger` is refused rather than answered with an empty list.
+
+Three consequences follow:
+
+- **Watch the trend, not the rejection.** Alert when your cursor approaches
+  `oldestLedger`; by the time the request is refused the history is already
+  gone.
+- **A week of downtime is not backfillable from the ledger.** Rebuild from the
+  counters (`service_count`, `lease_count`) and the read views, continue from
+  `oldestLedger`, and mark the range you cannot replay instead of treating it
+  as empty.
+- **Anything older than the window needs the explorer.** The history recorded
+  in [Deployments](deployments.md) is provable by transaction link, not by
+  `stellar events`, and not by a read once the entry's lifetime has run out.
+
+### What a provider must persist
+
+The contract is the source of truth for money, but it is not an archive. Keep
+these locally, keyed by id, and treat them as the recoverable record:
+
+- **Active leases** you are currently serving: lease id, service id, consumer,
+  allocated and used calls, expiry and locked deposit, plus the ledger you last
+  observed.
+- **Settled ids** so a restart does not re-settle or re-finalise a lease.
+- **Settlements awaiting finalisation**: lease id, the proposed payout and
+  refund, and `challengeable_until`, so the 24-hour window is never missed.
+- **The latest processed ledger** (checkpoint), so polling resumes instead of
+  replaying from zero.
+- **Service definitions** you registered: service id, rate per call and
+  endpoint hash, because `get_service` is only readable while its entry lives.
+
+Anything derived, such as counters or dashboards, can be rebuilt. Anything that
+moved funds cannot: if a settlement finalised and you lost the record, the
+money is still on chain but your books are wrong.
+
+### Checkpointing and resuming safely
+
+1. Persist `last_indexed_ledger` after every successful poll, atomically
+   (write to a temporary file, then rename), alongside the projection.
+2. On startup, resume from `last_indexed_ledger + 1` when the file exists and
+   the field is greater than zero.
+3. If the file is missing, start from an explicit `--start-ledger` and record
+   it. If it is corrupt, fail closed and name the file; do not silently reset.
+4. Before each poll, compare your cursor with `oldestLedger` from the previous
+   response. If the gap is closing, catch up before doing anything else.
+5. If the cursor has fallen behind the window, rebuild from the counters and
+   read views, continue from `oldestLedger`, and mark the missing range.
+6. Re-running a range is safe: key every row by `lease_id` or `service_id`
+   and make writes idempotent, because delivery is at least once.
+
+Example checkpoint file:
+
+```json
+{
+  "checkpoint_version": 1,
+  "leases": {},
+  "last_indexed_ledger": 5819120
+}
+```
+
+Resume command:
+
+```bash
+cargo run --manifest-path examples/indexer/Cargo.toml --   --rpc-url https://soroban-testnet.stellar.org   --contract-id <REGISTRY_CONTRACT_ID>   --ledger-file lease_ledger.json
+```
+
+Pass `--start-ledger <N>` to override the stored cursor, or `--reset` to
+re-index from scratch. See
+[Resuming where you left off](#resuming-where-you-left-off) for the event-side
+details.
 
 ## Settling
 

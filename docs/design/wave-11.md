@@ -1,5 +1,8 @@
 # Design notes: Wave 11 contract features
 
+> **Status:** Draft — partially shipped. Only #125 (bounded batch settlement)
+> shipped in v0.3.0; #124, #126 and #127 are not yet implemented on `main`.
+
 These notes cover four related upgrades to `KeyLeaseRegistry`:
 
 - [#124](https://github.com/KeyLease-Security/keylease-core/issues/124) lease top-up / renewal
@@ -7,11 +10,10 @@ These notes cover four related upgrades to `KeyLeaseRegistry`:
 - [#126](https://github.com/KeyLease-Security/keylease-core/issues/126) pull-payment claim model
 - [#127](https://github.com/KeyLease-Security/keylease-core/issues/127) optional signed usage receipts
 
-`CONTRIBUTING.md` asks `high` issues for a note with **Problem**, **Invariants**,
-**Approach**, **Threat model** and **Test plan**, approved before implementation.
-This page follows that structure for all four so the design can be reviewed
-alongside the code. The implementation is submitted in the same PR; maintainers
-can request changes to either before merge.
+This page follows the structure requested for large issues — **Problem**,
+**Invariants**, **Approach**, **Threat model** and **Test plan** — for all four
+so the design can be reviewed alongside the code. The implementation is submitted
+in the same PR; maintainers can request changes to either before merge.
 
 ## Shared constraint: storage compatibility
 

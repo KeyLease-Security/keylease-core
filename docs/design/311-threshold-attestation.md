@@ -1,9 +1,6 @@
 # Design note — M-of-N threshold attestation for services (#311)
 
-> **Status:** Proposed — **awaiting maintainer approval**. Per
-> [CONTRIBUTING](https://github.com/KeyLease-Security/keylease-core/blob/main/CONTRIBUTING.md),
-> a maintainer must approve this design; the accompanying PR implements it so
-> the review can happen against working code and tests.
+> **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 >
 > **Issue:** [#311 — Support M-of-N threshold attestation for services](https://github.com/KeyLease-Security/keylease-core/issues/311)
 > **Touches:** `contracts/registry/src/lib.rs`, `types.rs`, `storage.rs`,

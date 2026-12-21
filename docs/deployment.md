@@ -275,48 +275,68 @@ the steps must run in order and the result must be checked, so they are
 scripted:
 
 ```bash
+# Propose a new Wasm and wait for the contract's 24h delay.
 ./scripts/upgrade.sh --contract-id C... --admin keylease-admin
+
+# After the delay, install the proposal and migrate storage.
+./scripts/upgrade.sh --contract-id C... --admin keylease-admin --execute
 ```
 
 Both flags are required and have no defaults: the script will not guess which
 contract to replace or which key signs for it. `--admin` is a stellar CLI
-identity; its address is passed to `upgrade --admin` and must equal the live
-`get_admin`, which the script checks before it sends anything.
+identity; its address is passed to `propose_upgrade` and `execute_upgrade` and
+must equal the live `get_admin`, which the script checks before it sends
+anything.
 
 ### What the upgrade script does
+
+Propose mode (the default):
 
 ```text
 0. get_admin, version                     -> confirm the signer is the admin, record the live version
 1. cargo build --target wasm32v1-none --release --package keylease-registry
 2. stellar contract upload  <registry wasm> -> Wasm hash (must equal sha256 of the built file)
-3. stellar contract invoke -- upgrade      --admin <ADMIN> --new_wasm_hash <HASH>
-4. stellar contract invoke -- version      -> must equal [workspace.package] version in Cargo.toml
+3. stellar contract invoke -- propose_upgrade --admin <ADMIN> --new_wasm_hash <HASH>
+4. stellar contract invoke -- get_pending_upgrade -> hash and execute_after timestamp
 ```
 
-It then prints the Wasm hash, the version before and after, and the
-`stellar events` command (with the `contract_upgraded` topic filter and the
-ledger it started from) to confirm the upgrade event. It exits non-zero when:
+It then stops. Nothing is installed until `execute_after` (at least 24 hours
+after the proposal), and the script prints that timestamp and the wait
+requirement. Execute mode (`--execute`) runs after the delay:
+
+```text
+0. get_admin, get_pending_upgrade          -> confirm the signer is the admin and a proposal is pending
+1. stellar contract invoke -- execute_upgrade --admin <ADMIN>
+2. stellar contract invoke -- migrate --admin <ADMIN> (no-op when the schema is unchanged)
+3. stellar contract invoke -- version / schema_version -> verify the installed release
+```
+
+Cancel mode (`--cancel`) drops the pending proposal without installing code.
+
+It exits non-zero when:
 
 - `--contract-id` or `--admin` is missing, or the id is not a `C...` contract id;
 - the identity is not the registry admin;
-- the live contract already reports the workspace version — bump
+- in propose mode, the live contract already reports the workspace version — bump
   `[workspace.package] version` first, or pass `--allow-same-version` to
   re-install the same release deliberately;
 - the uploaded hash differs from the local build;
+- in execute mode, no proposal is pending, the 24h delay has not elapsed, or
+  `migrate` fails;
 - `version()` after the upgrade does not equal the workspace version.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--contract-id` | required (env `CONTRACT_ID`) | registry contract to upgrade |
 | `--admin` | required (env `ADMIN_IDENTITY`) | stellar CLI identity of the registry admin |
+| `--execute` | off | execute the pending proposal instead of proposing a new one |
+| `--cancel` | off | cancel the pending proposal instead of proposing a new one |
 | `--network` | `testnet` (env `NETWORK`) | network name from your CLI config |
 | `--allow-same-version` | off | proceed when the live version already equals the workspace version |
 | `--yes` | off | skip the confirmation prompt (required on a non-interactive shell) |
 
-`REGISTRY=C... SOURCE_ACCOUNT=keylease-admin ./scripts/deploy-testnet.sh --upgrade`
-builds and uploads the Wasm and then queues it behind the contract's 24h time
-lock; `--execute-upgrade` installs the proposal once that delay has elapsed and
-`--cancel-upgrade` drops it.
+The supported path is `scripts/upgrade.sh` (see [Upgrading](#upgrading));
+`deploy-testnet.sh` no longer drives the upgrade flow.
 
 ### Upgrading manually
 
@@ -439,8 +459,8 @@ successful migration, rolling back to the old Wasm leaves the registry stopped
 with `SchemaVersionUnsupported`, which is the intended outcome. The old code
 cannot read the new data, and it must not write over it.
 
-`scripts/deploy-testnet.sh --execute-upgrade` runs `execute_upgrade` and
-`migrate` back to back and prints the resulting `schema_version`.
+`scripts/upgrade.sh --execute` runs `execute_upgrade` and `migrate` back to
+back and prints the resulting `schema_version`.
 
 ### Upgrading safety checklist
 

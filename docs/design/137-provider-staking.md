@@ -1,8 +1,7 @@
 # Design note — Provider staking and slashing (#137)
 
-> **Status:** Proposed — **awaiting maintainer approval**. No contract code is
-> changed by this note. Per [CONTRIBUTING](https://github.com/KeyLease-Security/keylease-core/blob/main/CONTRIBUTING.md),
-> a maintainer must approve this design before implementation begins.
+> **Status:** Draft — not yet implemented. No contract code on `main` implements
+> this note; it remains a proposal for maintainer review.
 >
 > **Issue:** [#137 — Add provider staking and slashing for proven over-reporting](https://github.com/KeyLease-Security/keylease-core/issues/137)
 > **Target release:** v0.3.0 · **Touches:** `lib.rs`, `storage.rs`, `types.rs`, `events.rs`, `errors.rs`
