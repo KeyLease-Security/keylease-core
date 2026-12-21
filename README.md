@@ -293,11 +293,12 @@ stellar contract invoke --id $REGISTRY --network testnet --source-account keylea
      --provider $PROVIDER --rate_per_call 1000000 --endpoint_hash <64_HEX_CHARS>
 ```
 
-Upgrade an existing deployment in place (build → upload → `upgrade` → check
-`version()` against the workspace version):
+Upgrade an existing deployment in place through the propose/execute flow
+(build → upload → `propose_upgrade` → wait 24h → `execute_upgrade` + `migrate`):
 
 ```bash
 ./scripts/upgrade.sh --contract-id C... --admin keylease-admin
+./scripts/upgrade.sh --contract-id C... --admin keylease-admin --execute
 ```
 
 `--send=yes` is required for state-changing calls. Deployed addresses are

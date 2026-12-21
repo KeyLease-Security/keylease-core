@@ -35,7 +35,7 @@ token (checks-effects-interactions).
 `rate_per_call`, `locked_deposit`, `payout` and `refund` are `i128` amounts in
 the escrow token's **smallest unit** — base units, never whole tokens and never
 XLM. The contract does not convert, scale or round: it multiplies and adds
-integers. A lease therefore locks `rate_per_call × allocated_calls` base units,
+integers. A lease therefore locks `rate_per_call x allocated_calls` base units,
 and reading that integer as XLM is the most common integration mistake.
 
 ### Native SAC (XLM)
@@ -56,7 +56,7 @@ rate_per_call = 1,000,000 stroops
              = 1,000,000 / 10,000,000 XLM
              = 0.1 XLM per call
 
-500 calls -> locked_deposit = 1,000,000 × 500
+500 calls -> locked_deposit = 1,000,000 x 500
                             = 500,000,000 stroops
                             = 50 XLM
 ```
@@ -108,6 +108,30 @@ With a 10% protocol fee configured, a proposal for 320 verified calls splits as
 See [protocol.md — Challenged settlement with a protocol fee](protocol.md#challenged-settlement-with-a-protocol-fee-worked-example)
 for the full tables and error codes.
 
+### Protocol fee rounding
+
+`calculate_protocol_fee` computes the fee on the gross earned amount
+(`rate_per_call x verified_calls`) in basis points and rounds **down** to a
+whole token unit:
+
+```text
+fee = floor(earned x fee_bps / 10_000)
+```
+
+- `fee_bps` is capped at `MAX_PROTOCOL_FEE_BPS` (1,000 bps = 10%); higher
+  values return `FeeTooHigh`.
+- Rounding favors the provider and the consumer: the fee only shrinks, and the
+  consumer refund is never reduced by the fee.
+- Small earned amounts can round to a zero fee.
+- Revoked leases and upheld challenges pay no fee.
+
+| Earned (base units) | fee_bps | Fee | Provider receives | Consumer refund |
+| --- | --- | --- | --- | --- |
+| 0 | 1_000 | 0 | 0 | locked_deposit |
+| 1 | 1_000 | 0 | 1 | locked_deposit − 1 |
+| 10_000 | 1 | 1 | 9_999 | locked_deposit − 10_000 |
+| 320_000_000 | 1_000 | 32_000_000 | 288_000_000 | 180_000_000 |
+
 ## Constants
 
 Eleven values decide how much money a lease may lock, how much a service may
@@ -122,7 +146,7 @@ the source stays authoritative.
 | Constant | Value | Unit | Defined in | What it constrains |
 | --- | --- | --- | --- | --- |
 | `MAX_LEASE_DURATION_SECS` | `2_592_000` | seconds of lease term (= 30 days) | `lib.rs` | **caller input**: `create_lease.duration_secs` |
-| `MAX_LEASE_DEPOSIT` | `1_000_000_000_000` | escrow-token base units (= 100,000 of a 7-decimal token) | `lib.rs` | **caller input**: the `rate_per_call × requested_calls` product |
+| `MAX_LEASE_DEPOSIT` | `1_000_000_000_000` | escrow-token base units (= 100,000 of a 7-decimal token) | `lib.rs` | **caller input**: the `rate_per_call x requested_calls` product |
 | `MAX_RATE_PER_CALL` | `1_000_000_000_000` | escrow-token base units per call | `lib.rs` | **caller input**: `register_service.rate_per_call` |
 | `MAX_PROTOCOL_FEE_BPS` | `1_000` | basis points (= 10%) | `lib.rs` | **admin input**: `set_protocol_fee.fee_bps` |
 | `BASIS_POINTS_DENOMINATOR` | `10_000` | basis points (= 100%) | `lib.rs` | nothing directly: the fee-rate denominator |
@@ -181,7 +205,7 @@ See [protocol.md — Storage and lifetime](protocol.md#storage-and-lifetime).
 
 ### `MAX_LEASE_DEPOSIT = 1_000_000_000_000` — escrow-token base units
 
-**Why it exists:** `required_deposit` is `rate_per_call × requested_calls`, so one
+**Why it exists:** `required_deposit` is `rate_per_call x requested_calls`, so one
 extra zero in either argument multiplies straight into an escrow transfer.
 Checked arithmetic only refuses a product that does not fit `i128`; it cannot
 tell a deliberate wholesale lease from a fat-fingered one, and it cannot see a
@@ -228,8 +252,8 @@ one-call lease is already past the deposit cap.
 **Bounded range:** `0 < rate_per_call ≤ 1_000_000_000_000`; above it,
 `RateTooHigh` (37). The value is `MAX_LEASE_DEPOSIT` itself, which buys two
 properties at once — every listed service can fund at least its smallest lease,
-and the worst legal `rate_per_call × requested_calls` is
-`1_000_000_000_000 × u32::MAX` ≈ 4.3 × 10^21, below 2^72 and so inside `i128` by
+and the worst legal `rate_per_call x requested_calls` is
+`1_000_000_000_000 x u32::MAX` ≈ 4.3 x 10^21, below 2^72 and so inside `i128` by
 roughly 10^17.
 
 **Entry points:** [`register_service`](#register_service) enforces it at the
@@ -795,7 +819,7 @@ Publish a new leasable service.
 - **Errors:** `InvalidRate`, `RateTooHigh`, `InvalidEndpointHash`, `Overflow`.
 - **Notes:** the rate bound is enforced where the price is published, not where
   it is spent, so no consumer can ever be quoted a `rate_per_call` whose
-  deposit (`rate × allocated_calls`) is not representable in `i128`. Because
+  deposit (`rate x allocated_calls`) is not representable in `i128`. Because
   `MAX_RATE_PER_CALL` equals `MAX_LEASE_DEPOSIT` and a lease is at least one
   call, a service can also never be listed at a price no lease can fund.
 
@@ -975,10 +999,10 @@ Lock a deposit and mint a time-bound lease.
 - **Caller / auth:** `consumer` must authorize.
 - **Trigger:** a developer purchases metered access.
 - **Preconditions:** `requested_calls > 0`, `0 < duration_secs ≤
-  MAX_LEASE_DURATION_SECS`, `rate_per_call × requested_calls ≤
+  MAX_LEASE_DURATION_SECS`, `rate_per_call x requested_calls ≤
   MAX_LEASE_DEPOSIT`, the service exists and `is_active`, and `Token` is
   set.
-- **Effects:** `transfer(consumer → contract, rate_per_call × requested_calls)`,
+- **Effects:** `transfer(consumer → contract, rate_per_call x requested_calls)`,
   all in the escrow token's smallest unit (see
   [Rate units and stroops](#rate-units-and-stroops)).
 - **Returns:** the new `lease_id` (monotonic, starts at `1`).
@@ -1003,10 +1027,26 @@ without a separate mapping. All zeroes means no reference — the value plain
 signatures are unchanged.
 
 The deposit is bounded twice, and the two rejections mean different things.
-`Overflow` says `rate_per_call × requested_calls` does not fit `i128`.
+`Overflow` says `rate_per_call x requested_calls` does not fit `i128`.
 `DepositTooLarge` says it fits and is still more than one lease may lock. The
 bound is checked after the multiplication and before the lease id is allocated
 or the token is called, so a rejected lease moves nothing and consumes no id.
+
+### `create_lease_with_reference`
+
+```rust
+pub fn create_lease_with_reference(
+    env: Env,
+    consumer: Address,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    reference_hash: BytesN<32>,
+) -> Result<u64, Error>
+```
+
+Identical to `create_lease` except the consumer-chosen 32-byte
+`reference_hash` is stored on the lease and emitted in `lease_created`.
 
 ### `request_early_cancel`
 
@@ -1085,8 +1125,8 @@ balance immediately.
 - **Caller / auth:** `provider`, and it must own the lease's service.
 - **Preconditions:** a request is pending, the lease is not settled, and
   `verified_calls ≤ allocated_calls`.
-- **Effects:** `payout = rate_per_call × verified_calls`, `refund = rate_per_call
-  × (allocated_calls − verified_calls)`, both checked; `payout + refund` must
+- **Effects:** `payout = rate_per_call x verified_calls`, `refund = rate_per_call
+  x (allocated_calls − verified_calls)`, both checked; `payout + refund` must
   equal `locked_deposit`. Persists `used_calls`, `settled = true`, removes the
   request, then transfers the payout and refund.
 - **Events:** `lease_cancelled { lease_id, provider, consumer, verified_calls,
@@ -1123,7 +1163,7 @@ employer, a treasury, or a build system paying for a team member).
 - **Trigger:** a sponsor pays for a consumer's access.
 - **Preconditions:** identical to `create_lease` — same service checks, same
   bounds, same escrow math.
-- **Effects:** `transfer(consumer → contract, rate_per_call × requested_calls)`.
+- **Effects:** `transfer(consumer → contract, rate_per_call x requested_calls)`.
   The **consumer's** balance is debited, exactly as in `create_lease`; the
   delegate pays only the transaction fee and holds no claim on the lease.
 - **Returns:** the new `lease_id` (same counter as `create_lease`).
@@ -1136,6 +1176,22 @@ employer, a treasury, or a build system paying for a team member).
 - **Notes:** settlement and revocation are unchanged — the provider settles
   against the lease, and the **consumer** owns the refund path, including for a
   lease they never paid the fee for.
+
+### `create_lease_for_with_reference`
+
+```rust
+pub fn create_lease_for_with_reference(
+    env: Env,
+    delegate: Address,
+    consumer: Address,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    reference_hash: BytesN<32>,
+) -> Result<u64, Error>
+```
+
+Delegated equivalent of `create_lease_with_reference`.
 
 ### `set_usage_delegate`
 
@@ -1199,7 +1255,7 @@ Propose a settlement and open the consumer challenge window. No funds move yet.
   `verified_calls == allocated_calls`, and the service has no attestor.
 - **Effects:** persists `used_calls` and `settled = true`, then writes a
   `Settlement(lease_id)` entry with `state = Pending`, a gross earned amount of
-  `verified_calls × rate_per_call`, `payout = gross − protocol_fee`,
+  `verified_calls x rate_per_call`, `payout = gross − protocol_fee`,
   `refund = locked_deposit − gross` and
   `challengeable_until = now + CHALLENGE_WINDOW_SECS`. The rate is derived from
   `locked_deposit / allocated_calls`, so a later `update_service` cannot change
@@ -1278,6 +1334,15 @@ the service's registered `AttestorSet`.
   `AttestorNotConfigured`, `InsufficientAttestations`,
   `DuplicateAttestorSignature`, `UnknownAttestor`, `InvalidAttestorOrder`,
   `InvalidAttestorConfig`, plus the `settle_lease` settlement errors.
+
+### `finalize_settlements`
+
+```rust
+pub fn finalize_settlements(env: Env, lease_ids: Vec<u64>) -> Result<(), Error>
+```
+
+Release 1 to `MAX_FINALIZE_BATCH` pending proposals atomically. See
+`finalize_settlement` for the per-lease effects.
 
 ### `finalize_settlement`
 

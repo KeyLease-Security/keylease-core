@@ -1,9 +1,6 @@
 # Design note: time-locked registry upgrades
 
-> **Status: draft for maintainer review.** This note is required by
-> `CONTRIBUTING.md` for a 200-point (`high`) issue. Implementation was requested
-> explicitly, but merging the change is gated on a maintainer approving this
-> design.
+> **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 
 ## 1. Problem
 

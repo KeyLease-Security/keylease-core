@@ -1,8 +1,7 @@
 # Design note: transferable leases with consumer authorization
 
 - **Issue:** #134 — *Make leases transferable with consumer authorization*
-- **Status:** Implemented on `fix/134-transferable-leases`; a maintainer must
-  approve this note before the change is merged.
+- **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 - **Scope:** `contracts/registry/src/{lib,events,errors}.rs`, tests and docs. No
   storage change is required.
 

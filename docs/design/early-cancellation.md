@@ -1,8 +1,7 @@
 # Design note: early consumer cancellation with a defined refund
 
 - **Issue:** #135 — *Support early consumer cancellation with a defined refund*
-- **Status:** Implemented on `fix/135-early-consumer-cancellation`; a maintainer
-  must approve this note before the change is merged.
+- **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 - **Scope:** `contracts/registry/src/{lib,types,storage,events,errors}.rs`, tests
   and docs.
 
