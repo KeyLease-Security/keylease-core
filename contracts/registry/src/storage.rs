@@ -78,8 +78,8 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 use crate::errors::Error;
 use crate::types::{
     AttestorSet, CancelRequest, Lease, LeasePage, PendingAdminTransfer, PendingUpgrade,
-    ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats, Settlement,
-    SettlementFee,
+    ProviderLeasePage, ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats,
+    Settlement, SettlementFee,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -200,6 +200,9 @@ pub enum DataKey {
     Challenges(u32, u64),
     /// Optional per-service lease limits stored separately from `Service`.
     ServiceLimits(u64),
+    /// Lease ids opened against a provider's services, oldest first
+    /// (persistent storage). Derived state, appended to by [`save_lease`].
+    ProviderLeases(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -749,6 +752,7 @@ pub fn save_lease(env: &Env, lease: &Lease) {
         LEDGER_BUMP_THRESHOLD,
         lease_ttl_extend(env, lease),
     );
+    index_lease(env, lease);
 }
 
 /// Bump a lease entry's TTL to whatever its own policy asks for.
@@ -789,6 +793,95 @@ pub(crate) fn lease_ttl_extend(env: &Env, lease: &Lease) -> u32 {
     let ledgers = remaining_secs / LEDGER_CLOSE_SECS;
     let extend = ledgers.saturating_add(LEDGER_BUMP_THRESHOLD as u64);
     extend.min(ttl_ceiling(env) as u64) as u32
+}
+
+/// Append `lease.lease_id` to its service provider's lease index and keep that
+/// index alive.
+///
+/// The provider is resolved from the service record, the authority on who owns
+/// what. A lease whose service is missing is not indexed; the read path
+/// re-checks ownership anyway, so an index entry can only ever make a page
+/// shorter, never report a lease that belongs to someone else.
+fn index_lease(env: &Env, lease: &Lease) {
+    let Some(service) = env
+        .storage()
+        .persistent()
+        .get::<_, Service>(&DataKey::Service(lease.service_id))
+    else {
+        return;
+    };
+    let key = DataKey::ProviderLeases(service.provider.clone());
+    let mut ids: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+    if !ids.contains(lease.lease_id) {
+        ids.push_back(lease.lease_id);
+        env.storage().persistent().set(&key, &ids);
+    }
+    let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+}
+
+/// Return up to `limit` of `provider`'s lease ids, starting at index entry
+/// `after`, ascending by id.
+///
+/// Pure read: extends nothing, neither the listed leases nor the provider's
+/// index entry. Ids whose lease or service no longer belongs to the provider
+/// are dropped on read.
+pub fn get_provider_leases(
+    env: &Env,
+    provider: &Address,
+    after: u32,
+    limit: u32,
+) -> Result<ProviderLeasePage, Error> {
+    if limit > crate::MAX_PAGE_SIZE {
+        return Err(Error::InvalidLimit);
+    }
+    let key = DataKey::ProviderLeases(provider.clone());
+    let Some(ids) = env.storage().persistent().get::<DataKey, Vec<u64>>(&key) else {
+        return Ok(ProviderLeasePage {
+            lease_ids: Vec::new(env),
+            next: 0,
+            done: true,
+        });
+    };
+
+    let total = ids.len();
+    let mut cursor = after.min(total);
+    let mut lease_ids = Vec::new(env);
+    let mut consumed = 0u32;
+    while consumed < limit {
+        let Some(lease_id) = ids.get(cursor) else {
+            break;
+        };
+        cursor += 1;
+        consumed += 1;
+        if indexed_lease(env, provider, lease_id) {
+            lease_ids.push_back(lease_id);
+        }
+    }
+
+    Ok(ProviderLeasePage {
+        lease_ids,
+        next: cursor,
+        done: cursor >= total,
+    })
+}
+
+/// Whether `lease_id` was opened against a service still owned by `provider`.
+fn indexed_lease(env: &Env, provider: &Address, lease_id: u64) -> bool {
+    let Some(lease) = env
+        .storage()
+        .persistent()
+        .get::<_, Lease>(&DataKey::Lease(lease_id))
+    else {
+        return false;
+    };
+    indexed_service(env, provider, lease.service_id)
 }
 
 /// Pure lookup: reads a lease and touches no storage metadata.

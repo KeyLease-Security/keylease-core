@@ -122,7 +122,7 @@ pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
     EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
-    PendingAdminTransfer, PendingUpgrade, ProviderServicePage, Service, ServiceLimits, ServicePage,
+    PendingAdminTransfer, PendingUpgrade, ProviderLeasePage, ProviderServicePage, Service, ServiceLimits, ServicePage,
     ServiceStats, Settlement, SettlementFee, SettlementPreview, SettlementState,
     ThresholdUsageAttestation, UsageAttestation,
 };
@@ -1953,6 +1953,35 @@ impl KeyLeaseRegistry {
         storage::get_provider_services(&env, &provider, after, limit)
     }
 
+    /// List the leases opened against `provider`'s services, oldest first, one
+    /// bounded page at a time.
+    ///
+    /// Reads `limit` entries from the provider's lease index starting at `after`
+    /// and returns them with the cursor to pass back for the next page. Keep
+    /// paging while `done` is `false`; `next` counts index entries consumed, not
+    /// ids returned, so a page can be legitimately short when an entry no longer
+    /// belongs to the provider.
+    ///
+    /// Ownership is re-checked against each lease's `Service` record, which is
+    /// the authority: the index is derived state that is appended to on write
+    /// but pruned only on read. A provider with no index yet returns an empty
+    /// page rather than an error, so a new account can page before it registers.
+    ///
+    /// Pure read: like every other view, it extends no TTL, its own index entry
+    /// included. Use [`KeyLeaseRegistry::create_lease`] to keep a provider's
+    /// index alive.
+    pub fn leases_for_provider(
+        env: Env,
+        provider: Address,
+        after: u32,
+        limit: u32,
+    ) -> Result<ProviderLeasePage, Error> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        storage::get_provider_leases(&env, &provider, after, limit)
+    }
+
     /// Fetch a lease. Pure read: never extends a TTL.
     ///
     /// Use [`KeyLeaseRegistry::bump_lease`] to keep an entry alive.
@@ -2546,6 +2575,7 @@ fn mint_lease(
     // checks-effects-interactions: the lease exists before the token is
     // called, and the whole transaction reverts if the transfer does.
     storage::save_lease(env, &lease);
+    storage::index_provider_lease(env, &service.provider, lease_id);
     storage::extend_instance_ttl(env);
     // `get_service` above is a pure read, so an actively-leased service is
     // kept alive by the lease that consumes it.
