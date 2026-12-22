@@ -5586,6 +5586,68 @@ fn test_lease_reads_never_extend_ttl() {
 }
 
 #[test]
+fn test_is_lease_settleable_boundaries_and_states() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Active, not expired, not fully consumed.
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+
+    // Exact expiry boundary: expires_at == now is expired.
+    env.ledger().set_timestamp(4_600);
+    assert!(ctx.registry.is_lease_settleable(&lease_id));
+
+    // One second before expiry: still active.
+    env.ledger().set_timestamp(4_599);
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+
+    // Fully consumed before expiry is settleable.
+    env.ledger().set_timestamp(1_000);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+
+    // Settled lease is never settleable.
+    env.ledger().set_timestamp(4_601);
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+
+    // Revoked lease is never settleable.
+    let revoked_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_600 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &revoked_id);
+    assert!(!ctx.registry.is_lease_settleable(&revoked_id));
+
+    // Unknown lease is not settleable.
+    assert!(!ctx.registry.is_lease_settleable(&999));
+}
+
+#[test]
+fn test_is_lease_settleable_never_extends_ttl() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let horizon = storage::lease_ttl_extend(&env, &ctx.registry.get_lease(&lease_id));
+    advance_until_bump_is_due(&env, horizon);
+    env.ledger().set_timestamp(4_600);
+
+    ctx.registry.is_lease_settleable(&lease_id);
+
+    let (bumps, writes, rent) = last_invocation(&env);
+    assert_eq!(bumps, 0, "is_lease_settleable extended a storage TTL");
+    assert_eq!(writes, 0, "is_lease_settleable wrote the ledger");
+    assert_eq!(rent, 0, "is_lease_settleable charged the caller rent");
+}
+
+#[test]
 fn test_revoked_lease_status_read_never_extends_the_marker() {
     let env = Env::default();
     env.ledger().set_timestamp(1_000);

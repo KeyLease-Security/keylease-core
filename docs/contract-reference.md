@@ -500,6 +500,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `preview_settlement` | `(lease_id: u64, verified_calls: u32) -> Result<SettlementPreview, Error>` | Predict the split `KeyLeaseRegistry::settle_lease` would propose, without auth and without proposing anything. |
 | `preview_early_cancel` | `(lease_id: u64, verified_calls: u32) -> Result<EarlyCancelPreview, Error>` | Predict the split `KeyLeaseRegistry::approve_early_cancel` would release, without auth and without cancelling anything. |
 | `lease_status` | `(lease_id: u64) -> Result<LeaseStatus, Error>` | Derive the lifecycle status of a lease at the current ledger time. |
+| `is_lease_settleable` | `(lease_id: u64) -> Result<bool, Error>` | Report whether a lease is unsettled and either expired or fully consumed at the current ledger time. |
 | `service_stats` | `(service_id: u64) -> Result<ServiceStats, Error>` | Lifetime settlement totals for a service: leases settled, calls billed and tokens paid out. |
 | `remaining_calls` | `(lease_id: u64) -> Result<u32, Error>` | Number of calls still available on a lease (zero once settled/expired). |
 | `locked_balance` | `(lease_id: u64) -> Result<i128, Error>` | Escrow balance owed to a lease, in token stroops, at the current ledger time. |
@@ -1989,6 +1990,7 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `preview_settlement` | `(env, lease_id: u64, verified_calls: u32) -> Result<SettlementPreview, Error>` | the earned, fee, payout, refund and `challengeable_until` `settle_lease` would propose |
 | `preview_early_cancel` | `(env, lease_id: u64, verified_calls: u32) -> Result<EarlyCancelPreview, Error>` | the payout and refund `approve_early_cancel` would release |
 | `lease_status` | `(env, lease_id: u64) -> Result<LeaseStatus, Error>` | derived status at current ledger time |
+| `is_lease_settleable` | `(env, lease_id: u64) -> Result<bool, Error>` | `true` when the lease is unsettled and either expired or fully consumed at current ledger time; `false` for settled, revoked or unknown leases |
 | `remaining_calls` | `(env, lease_id: u64) -> Result<u32, Error>` | calls left; `0` once settled **or** expired |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; `0` once settled |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; stays at `locked_deposit` while a settlement is pending or challenged; `0` once finalized or revoked |
@@ -2044,6 +2046,7 @@ Start both views at zero with a limit from 1 to 100. Stop only at `done`.
 | `preview_settlement` | `Lease(u64)`, `Service(u64)`, protocol fee (instance) | no |
 | `preview_early_cancel` | `Lease(u64)`, `Service(u64)` | no |
 | `lease_status` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
+| `is_lease_settleable` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
 | `remaining_calls` | `Lease(u64)` | no |
 | `locked_balance` | `Lease(u64)`, and `Settlement(u64)` plus `SettlementFee(u64)` when settled | no |
 | `get_settlement` | `Settlement(u64)`, `SettlementFee(u64)` | **yes** (settlement and fee entries) |
