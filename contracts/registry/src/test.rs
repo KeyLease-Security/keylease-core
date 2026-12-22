@@ -33,13 +33,13 @@ use crate::types::{
     AttestorSet, AttestorSignature, Service, ServiceStats, ThresholdUsageAttestation,
     UsageAttestation,
 };
+use crate::MAX_ATTESTATION_VALIDITY_SECS;
 use crate::{
     usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
     PendingAdminTransfer, PendingLeaseTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS,
-    ATTESTATION_MESSAGE_LEN, CHALLENGE_WINDOW_SECS, LEASE_TRANSFER_WINDOW_SECS,
-    MAX_ATTESTATION_VALIDITY_SECS, MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT,
-    MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL,
-    SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    ATTESTATION_MESSAGE_LEN, CHALLENGE_WINDOW_SECS, FEE_CHANGE_DELAY_SECS,
+    LEASE_TRANSFER_WINDOW_SECS, MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
+    MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
@@ -7781,7 +7781,7 @@ fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 69] = [
+const ERROR_ABI: [(u32, Error); 72] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -7848,9 +7848,12 @@ const ERROR_ABI: [(u32, Error); 69] = [
     (64, Error::ServiceRetired),
     (65, Error::EscrowCapExceeded),
     (66, Error::InvalidEscrowCap),
-    (67, Error::AttestationValidityTooLong),
-    (68, Error::OpenLeaseLimitExceeded),
-    (69, Error::InvalidOpenLeaseLimit),
+    (67, Error::EscrowTokenLocked),
+    (68, Error::NoPendingProtocolFee),
+    (69, Error::ProtocolFeeDelayNotElapsed),
+    (70, Error::InvalidOpenLeaseLimit),
+    (71, Error::OpenLeaseLimitExceeded),
+    (72, Error::AttestationValidityTooLong),
 ];
 
 #[test]
@@ -9447,6 +9450,165 @@ fn test_paused_read_views_preserve_ttl_and_explicit_bumps_remain_available() {
     ctx.registry.bump_service(&service_id);
     ctx.registry.bump_lease(&cancel);
     assert!(ctx.registry.is_paused());
+}
+
+#[test]
+fn test_paused_contract_blocks_service_updates_attestors_and_transfers() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let target = Address::generate(&env);
+
+    ctx.registry.pause(&ctx.admin);
+
+    assert_eq!(
+        ctx.registry.try_update_service(
+            &ctx.provider,
+            &service_id,
+            &RATE,
+            &BytesN::from_array(&env, &[2u8; 32]),
+        ),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        ctx.registry.try_set_service_attestor(
+            &ctx.provider,
+            &service_id,
+            &Some(BytesN::from_array(&env, &[3u8; 32]))
+        ),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_transfer_lease(&ctx.consumer, &lease_id, &target),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_propose_lease_transfer(&ctx.consumer, &lease_id, &target),
+        Err(Ok(Error::ContractPaused))
+    );
+}
+
+#[test]
+fn test_get_service_attestor_view_set_clear_unknown_and_ttl() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let key = BytesN::from_array(&env, &[7u8; 32]);
+
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &Some(key.clone()));
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), Some(key));
+
+    let registry_id = ctx.registry_id();
+    let before = persistent_ttl(&env, &registry_id, &DataKey::ServiceAttestor(service_id));
+    ctx.registry.get_service_attestor(&service_id);
+    assert_eq!(
+        persistent_ttl(&env, &registry_id, &DataKey::ServiceAttestor(service_id)),
+        before
+    );
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &None);
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    assert_eq!(
+        ctx.registry.try_get_service_attestor(&404),
+        Err(Ok(Error::ServiceNotFound))
+    );
+}
+
+#[test]
+fn test_set_token_rejects_active_and_pending_settlement_but_allows_revoked() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let second_token_id = env.register(MockToken, ());
+    MockTokenClient::new(&env, &second_token_id).init(&ctx.admin);
+
+    let service_id = register_default_service(&env, &ctx);
+    let active = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    assert_eq!(
+        ctx.registry.try_set_token(&ctx.admin, &second_token_id),
+        Err(Ok(Error::EscrowTokenLocked))
+    );
+
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &active, &10);
+    assert_eq!(
+        ctx.registry.try_set_token(&ctx.admin, &second_token_id),
+        Err(Ok(Error::EscrowTokenLocked))
+    );
+
+    env.ledger().set_timestamp(4_601 + CHALLENGE_WINDOW_SECS);
+    ctx.registry.finalize_settlement(&active);
+
+    ctx.registry.set_token(&ctx.admin, &second_token_id);
+    assert_eq!(ctx.registry.get_token(), second_token_id);
+}
+
+#[test]
+fn test_protocol_fee_proposal_cancel_execute_and_events() {
+    let env = Env::default();
+    env.ledger().set_timestamp(10_000);
+    let ctx = setup(&env);
+    let recipient = Address::generate(&env);
+
+    ctx.registry
+        .propose_protocol_fee(&ctx.admin, &250, &Some(recipient.clone()));
+    assert!(!env.events().all().events().is_empty());
+    let pending = ctx.registry.get_pending_protocol_fee().unwrap();
+    assert_eq!(pending.fee_bps, 250);
+    assert_eq!(pending.fee_recipient, Some(recipient.clone()));
+    assert_eq!(pending.execute_after, 10_000 + FEE_CHANGE_DELAY_SECS);
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
+
+    assert_eq!(
+        ctx.registry.try_execute_protocol_fee(&ctx.admin),
+        Err(Ok(Error::ProtocolFeeDelayNotElapsed))
+    );
+
+    env.ledger().set_timestamp(10_000 + FEE_CHANGE_DELAY_SECS);
+    ctx.registry.execute_protocol_fee(&ctx.admin);
+    assert_eq!(
+        ctx.registry.get_protocol_fee(),
+        (250, Some(recipient.clone()))
+    );
+    let cancelled_recipient = Address::generate(&env);
+    ctx.registry
+        .propose_protocol_fee(&ctx.admin, &500, &Some(cancelled_recipient.clone()));
+    ctx.registry.cancel_protocol_fee(&ctx.admin);
+    assert!(ctx.registry.get_pending_protocol_fee().is_none());
+    assert_eq!(ctx.registry.get_protocol_fee().0, 250);
+}
+
+#[test]
+fn test_fee_change_proposed_before_lease_applies_only_after_execution() {
+    let env = Env::default();
+    env.ledger().set_timestamp(20_000);
+    let ctx = setup(&env);
+    let recipient = Address::generate(&env);
+    let service_id = register_default_service(&env, &ctx);
+
+    ctx.registry
+        .propose_protocol_fee(&ctx.admin, &250, &Some(recipient));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
+
+    env.ledger().set_timestamp(20_000 + FEE_CHANGE_DELAY_SECS);
+    ctx.registry.execute_protocol_fee(&ctx.admin);
+    assert_eq!(ctx.registry.get_protocol_fee().0, 250);
+
+    env.ledger().set_timestamp(20_000 + 3_600);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
 }
 
 // ---------------------------------------------------------------------------

@@ -167,13 +167,17 @@ pub enum Error {
     /// `set_escrow_cap` was given a non-positive cap, or one below the value
     /// already locked in escrow.
     InvalidEscrowCap = 66,
-    /// The attestation's `valid_until` is further ahead of ledger time than
-    /// `MAX_ATTESTATION_VALIDITY_SECS` allows.
-    AttestationValidityTooLong = 67,
-    /// The consumer already holds the service's configured maximum number of
-    /// unsettled leases.
-    OpenLeaseLimitExceeded = 68,
-    /// `set_service_open_lease_limit` was given `Some(0)`; pass `None` to clear
-    /// the cap or a positive limit to set it.
-    InvalidOpenLeaseLimit = 69,
+    /// The escrow token cannot be changed while any lease is unsettled or a
+    /// settlement remains pending.
+    EscrowTokenLocked = 67,
+    /// No protocol fee change is pending.
+    NoPendingProtocolFee = 68,
+    /// A pending protocol fee change cannot execute before its delay elapses.
+    ProtocolFeeDelayNotElapsed = 69,
+    /// The open-lease limit must be positive when set.
+    InvalidOpenLeaseLimit = 70,
+    /// The consumer already holds the configured open-lease limit.
+    OpenLeaseLimitExceeded = 71,
+    /// An attestation's validity window exceeds the maximum allowed duration.
+    AttestationValidityTooLong = 72,
 }

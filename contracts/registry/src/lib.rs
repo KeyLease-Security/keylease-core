@@ -114,19 +114,20 @@ pub use crate::events::{
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
-    LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeSet,
-    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet,
-    ServiceOpenLeaseLimitSet, ServiceRateUpdated, ServiceRegistered, ServiceRetired,
-    ServiceStatusChanged, UpgradeCancelled, UpgradeProposed, UsageDelegateChanged,
-    EVENT_SCHEMA_VERSION,
+    LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeCanceled,
+    ProtocolFeeExecuted, ProtocolFeeProposed, ProtocolFeeSet, RegistryInitialized, SchemaMigrated,
+    ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet, ServiceOpenLeaseLimitSet,
+    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
+    UpgradeProposed, UsageDelegateChanged, EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
     ConsumerLeasePage, EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
-    PendingAdminTransfer, PendingLeaseTransfer, PendingUpgrade, ProtocolConstants,
-    ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats, Settlement,
-    SettlementFee, SettlementPreview, SettlementState, ThresholdUsageAttestation, UsageAttestation,
+    PendingAdminTransfer, PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade,
+    ProtocolConstants, ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats,
+    Settlement, SettlementFee, SettlementPreview, SettlementState, ThresholdUsageAttestation,
+    UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -158,6 +159,9 @@ pub const SETTLE_GRACE_PERIOD_SECS: u64 = 24 * 60 * 60;
 /// on-ledger before any new rules can take effect, so a lease created under the
 /// current code can be settled before the contract changes underneath it.
 pub const UPGRADE_DELAY_SECS: u64 = 24 * 60 * 60;
+
+/// Mandatory wait between proposing and executing a protocol fee change.
+pub const FEE_CHANGE_DELAY_SECS: u64 = 24 * 60 * 60;
 
 /// Window after a settlement is proposed during which the consumer may dispute
 /// the provider's reported call count. The payout stays locked until it closes.
@@ -464,6 +468,9 @@ impl KeyLeaseRegistry {
         if storage::get_token(&env) == Some(token.clone()) {
             return Ok(());
         }
+        if storage::escrow_token_locked(&env) {
+            return Err(Error::EscrowTokenLocked);
+        }
 
         // Read-only SEP-41 probe: proves the address exports a working
         // `balance(Address) -> i128`. It moves no tokens and writes nothing on
@@ -486,15 +493,10 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
-    /// Configure the protocol fee and its recipient. Admin only.
+    /// Propose a protocol fee change. Admin only.
     ///
-    /// `fee_bps` is in basis points (10,000 = 100%) and cannot exceed
-    /// [`MAX_PROTOCOL_FEE_BPS`]. A zero fee may have no recipient; a positive
-    /// fee requires one. The registry itself cannot be the recipient.
-    ///
-    /// The configuration is read when a settlement is proposed, so it applies
-    /// to leases created before the change but never retroactively to a
-    /// settlement already waiting out its challenge window.
+    /// Deprecated migration entry point: this call now queues the change for
+    /// [`FEE_CHANGE_DELAY_SECS`] and does not change the active fee immediately.
     pub fn set_protocol_fee(
         env: Env,
         admin: Address,
@@ -526,6 +528,95 @@ impl KeyLeaseRegistry {
             admin,
             fee_bps,
             fee_recipient,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Queue a protocol fee and recipient change behind a 24-hour delay.
+    pub fn propose_protocol_fee(
+        env: Env,
+        admin: Address,
+        fee_bps: u32,
+        fee_recipient: Option<Address>,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+
+        if fee_bps > MAX_PROTOCOL_FEE_BPS {
+            return Err(Error::FeeTooHigh);
+        }
+        if fee_bps > 0 && fee_recipient.is_none() {
+            return Err(Error::FeeRecipientNotSet);
+        }
+        if fee_recipient
+            .as_ref()
+            .is_some_and(|recipient| recipient == &env.current_contract_address())
+        {
+            return Err(Error::InvalidFeeRecipient);
+        }
+        let execute_after = env
+            .ledger()
+            .timestamp()
+            .checked_add(FEE_CHANGE_DELAY_SECS)
+            .ok_or(Error::Overflow)?;
+        storage::set_pending_protocol_fee(
+            &env,
+            &PendingProtocolFee {
+                fee_bps,
+                fee_recipient: fee_recipient.clone(),
+                execute_after,
+            },
+        );
+        storage::extend_instance_ttl(&env);
+        ProtocolFeeProposed {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            fee_bps,
+            fee_recipient,
+            execute_after,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending protocol fee change. Admin only.
+    pub fn cancel_protocol_fee(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+        let pending = storage::get_pending_protocol_fee(&env).ok_or(Error::NoPendingProtocolFee)?;
+        storage::remove_pending_protocol_fee(&env);
+        storage::extend_instance_ttl(&env);
+        ProtocolFeeCanceled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            fee_bps: pending.fee_bps,
+            fee_recipient: pending.fee_recipient,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Execute a protocol fee change after the mandatory delay. Admin only.
+    pub fn execute_protocol_fee(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+        let pending = storage::get_pending_protocol_fee(&env).ok_or(Error::NoPendingProtocolFee)?;
+        if env.ledger().timestamp() < pending.execute_after {
+            return Err(Error::ProtocolFeeDelayNotElapsed);
+        }
+        storage::set_protocol_fee_bps(&env, pending.fee_bps);
+        storage::set_fee_recipient(&env, pending.fee_recipient.clone());
+        storage::remove_pending_protocol_fee(&env);
+        storage::extend_instance_ttl(&env);
+        ProtocolFeeExecuted {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            fee_bps: pending.fee_bps,
+            fee_recipient: pending.fee_recipient,
         }
         .publish(&env);
         Ok(())
@@ -994,6 +1085,9 @@ impl KeyLeaseRegistry {
     ) -> Result<(), Error> {
         provider.require_auth();
         storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
 
         let mut service = storage::get_service(&env, service_id)?;
         if service.provider != provider {
@@ -1057,6 +1151,9 @@ impl KeyLeaseRegistry {
     ) -> Result<(), Error> {
         provider.require_auth();
         storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
 
         let service = storage::get_service(&env, service_id)?;
         if service.provider != provider {
@@ -1402,6 +1499,10 @@ impl KeyLeaseRegistry {
     pub fn request_early_cancel(env: Env, consumer: Address, lease_id: u64) -> Result<(), Error> {
         consumer.require_auth();
         storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
+        storage::check_schema(&env)?;
 
         let lease = storage::get_lease(&env, lease_id)?;
         if lease.consumer != consumer {
@@ -1685,6 +1786,9 @@ impl KeyLeaseRegistry {
     ) -> Result<u64, Error> {
         consumer.require_auth();
         storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
 
         let lease = storage::get_lease(&env, lease_id)?;
         if lease.consumer != consumer {
@@ -1781,6 +1885,9 @@ impl KeyLeaseRegistry {
     ) -> Result<(), Error> {
         new_consumer.require_auth();
         storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
 
         let mut lease = storage::get_lease(&env, lease_id)?;
         let pending = storage::get_pending_lease_transfer(&env, lease_id)
@@ -1849,6 +1956,10 @@ impl KeyLeaseRegistry {
         new_consumer: Address,
     ) -> Result<(), Error> {
         consumer.require_auth();
+        storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
 
         let mut lease = storage::get_lease(&env, lease_id)?;
         if lease.consumer != consumer {
@@ -2387,6 +2498,11 @@ impl KeyLeaseRegistry {
         storage::get_pending_upgrade(&env)
     }
 
+    /// Pending protocol fee change waiting out its delay, if one has been proposed.
+    pub fn get_pending_protocol_fee(env: Env) -> Option<PendingProtocolFee> {
+        storage::get_pending_protocol_fee(&env)
+    }
+
     /// Version string embedded in the Wasm by `contractmeta!`.
     pub fn version(env: Env) -> String {
         String::from_str(&env, env!("CARGO_PKG_VERSION"))
@@ -2744,8 +2860,9 @@ impl KeyLeaseRegistry {
 
     /// Fetch the single-key settlement attestor configured for `service_id`,
     /// if any. Pure read: extends no TTL.
-    pub fn get_service_attestor(env: Env, service_id: u64) -> Option<BytesN<32>> {
-        storage::get_service_attestor(&env, service_id)
+    pub fn get_service_attestor(env: Env, service_id: u64) -> Result<Option<BytesN<32>>, Error> {
+        let _ = storage::get_service(&env, service_id)?;
+        Ok(storage::get_service_attestor(&env, service_id))
     }
 
     /// Fetch the M-of-N threshold attestor configuration for `service_id`, if
@@ -2777,6 +2894,7 @@ impl KeyLeaseRegistry {
         (storage::escrow_cap(&env), storage::total_locked(&env))
     }
 
+    /// Return whether the registry is currently paused.
     pub fn is_paused(env: Env) -> bool {
         storage::is_paused(&env)
     }

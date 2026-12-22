@@ -19,6 +19,9 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_unpause().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_token().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_protocol_fee().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_propose_protocol_fee().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_cancel_protocol_fee().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_execute_protocol_fee().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_propose_upgrade().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_cancel_upgrade().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_execute_upgrade().to_vec(),
@@ -59,6 +62,7 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_get_token().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_protocol_fee().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_pending_upgrade().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_pending_protocol_fee().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_pending_admin().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_pending_lease_transfer().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_version().to_vec(),
@@ -123,12 +127,18 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
     );
     entries
         .push(ScSpecEntry::from_xdr(crate::ProtocolConstants::spec_xdr(), Limits::none()).unwrap());
+    entries.push(
+        ScSpecEntry::from_xdr(crate::PendingProtocolFee::spec_xdr(), Limits::none()).unwrap(),
+    );
 
     // Events
     let events: Vec<Vec<u8>> = vec![
         crate::events::RegistryInitialized::spec_xdr().to_vec(),
         crate::events::EscrowTokenSet::spec_xdr().to_vec(),
         crate::events::ProtocolFeeSet::spec_xdr().to_vec(),
+        crate::events::ProtocolFeeProposed::spec_xdr().to_vec(),
+        crate::events::ProtocolFeeCanceled::spec_xdr().to_vec(),
+        crate::events::ProtocolFeeExecuted::spec_xdr().to_vec(),
         crate::events::EscrowCapSet::spec_xdr().to_vec(),
         crate::events::ServiceRegistered::spec_xdr().to_vec(),
         crate::events::ServiceStatusChanged::spec_xdr().to_vec(),

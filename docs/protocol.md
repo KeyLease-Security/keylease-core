@@ -173,8 +173,9 @@ opt a service into a stronger mode with `set_service_attestor`: settlement must
 then be submitted through `settle_lease_attested` with an ed25519 signature over
 `usage_attestation_message`, which binds the registry contract id, lease id,
 service id and reported call count. Early cancellations on such a service must
-use `approve_early_cancel_attested` (or `approve_early_cancel_threshold`); the
-plain `approve_early_cancel` returns `AttestationRequired`. Clearing the attestor (`None`) restores the default unsigned mode.
+use `approve_early_cancel_attested` (or `approve_early_cancel_threshold`);
+the plain `approve_early_cancel` returns `AttestationRequired`. Clearing the
+attestor (`None`) restores the default unsigned mode.
 
 ### The consumer challenge window
 

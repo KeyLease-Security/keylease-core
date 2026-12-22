@@ -117,6 +117,18 @@ pub struct PendingUpgrade {
     pub execute_after: u64,
 }
 
+/// A proposed protocol fee change waiting out its mandatory delay.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingProtocolFee {
+    /// Fee in basis points (10,000 basis points = 100%).
+    pub fee_bps: u32,
+    /// Recipient that will receive the fee.
+    pub fee_recipient: Option<Address>,
+    /// Ledger timestamp at which execution becomes legal.
+    pub execute_after: u64,
+}
+
 /// What [`crate::KeyLeaseRegistry::create_lease`] would lock, computed without
 /// authorization and without moving funds.
 ///

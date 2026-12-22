@@ -90,7 +90,7 @@
   },
   {
     "function_v0": {
-      "doc": "Configure the protocol fee and its recipient. Admin only.\\n\\n`fee_bps` is in basis points (10,000 = 100%) and cannot exceed\\n[`MAX_PROTOCOL_FEE_BPS`]. A zero fee may have no recipient; a positive\\nfee requires one. The registry itself cannot be the recipient.\\n\\nThe configuration is read when a settlement is proposed, so it applies\\nto leases created before the change but never retroactively to a\\nsettlement already waiting out its challenge window.",
+      "doc": "Propose a protocol fee change. Admin only.\\n\\nDeprecated migration entry point: this call now queues the change for\\n[`FEE_CHANGE_DELAY_SECS`] and does not change the active fee immediately.",
       "name": "set_protocol_fee",
       "inputs": [
         {
@@ -111,6 +111,83 @@
               "value_type": "address"
             }
           }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Queue a protocol fee and recipient change behind a 24-hour delay.",
+      "name": "propose_protocol_fee",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "fee_bps",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Cancel a pending protocol fee change. Admin only.",
+      "name": "cancel_protocol_fee",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Execute a protocol fee change after the mandatory delay. Admin only.",
+      "name": "execute_protocol_fee",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
         }
       ],
       "outputs": [
@@ -1277,6 +1354,24 @@
   },
   {
     "function_v0": {
+      "doc": "Pending protocol fee change waiting out its delay, if one has been proposed.",
+      "name": "get_pending_protocol_fee",
+      "inputs": [],
+      "outputs": [
+        {
+          "option": {
+            "value_type": {
+              "udt": {
+                "name": "PendingProtocolFee"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "The pending admin transfer, if any. Pure read.\\n\\nAn expired proposal is still returned (compare `expires_at` with the\\nledger time) until the admin cancels or replaces it; it can no longer be\\naccepted.",
       "name": "get_pending_admin",
       "inputs": [],
@@ -1424,12 +1519,17 @@
       ],
       "outputs": [
         {
-          "option": {
-            "value_type": {
-              "bytes_n": {
-                "n": 32
+          "result": {
+            "ok_type": {
+              "option": {
+                "value_type": {
+                  "bytes_n": {
+                    "n": 32
+                  }
+                }
               }
-            }
+            },
+            "error_type": "error"
           }
         }
       ]
@@ -1814,7 +1914,7 @@
   },
   {
     "function_v0": {
-      "doc": "",
+      "doc": "Return whether the registry is currently paused.",
       "name": "is_paused",
       "inputs": [],
       "outputs": [
@@ -2621,6 +2721,34 @@
     }
   },
   {
+    "udt_struct_v0": {
+      "doc": "A proposed protocol fee change waiting out its mandatory delay.",
+      "lib": "",
+      "name": "PendingProtocolFee",
+      "fields": [
+        {
+          "doc": "Ledger timestamp at which execution becomes legal.",
+          "name": "execute_after",
+          "type_": "u64"
+        },
+        {
+          "doc": "Fee in basis points (10,000 basis points = 100%).",
+          "name": "fee_bps",
+          "type_": "u32"
+        },
+        {
+          "doc": "Recipient that will receive the fee.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
     "event_v0": {
       "doc": "Emitted once, when the registry is initialized.",
       "lib": "",
@@ -2705,6 +2833,135 @@
         },
         {
           "doc": "Recipient of non-zero settlement fees, if configured.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the admin proposes a timelocked protocol fee change.",
+      "lib": "",
+      "name": "ProtocolFeeProposed",
+      "prefix_topics": [
+        "protocol_fee_proposed"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that proposed the change.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Proposed fee in basis points.",
+          "name": "fee_bps",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Proposed fee recipient.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          },
+          "location": "data"
+        },
+        {
+          "doc": "Earliest ledger timestamp at which the proposal may execute.",
+          "name": "execute_after",
+          "type_": "u64",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the admin cancels a pending protocol fee change.",
+      "lib": "",
+      "name": "ProtocolFeeCanceled",
+      "prefix_topics": [
+        "protocol_fee_canceled"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that cancelled the proposal.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Cancelled fee in basis points.",
+          "name": "fee_bps",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Cancelled fee recipient.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when a timelocked protocol fee change executes.",
+      "lib": "",
+      "name": "ProtocolFeeExecuted",
+      "prefix_topics": [
+        "protocol_fee_executed"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that executed the proposal.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Active fee in basis points.",
+          "name": "fee_bps",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Active fee recipient.",
           "name": "fee_recipient",
           "type_": {
             "option": {
@@ -4250,19 +4507,34 @@
           "value": 66
         },
         {
-          "doc": "The attestation's `valid_until` is further ahead of ledger time than\\n`MAX_ATTESTATION_VALIDITY_SECS` allows.",
-          "name": "AttestationValidityTooLong",
+          "doc": "The escrow token cannot be changed while any lease is unsettled or a\\nsettlement remains pending.",
+          "name": "EscrowTokenLocked",
           "value": 67
         },
         {
-          "doc": "The consumer already holds the service's configured maximum number of\\nunsettled leases.",
-          "name": "OpenLeaseLimitExceeded",
+          "doc": "No protocol fee change is pending.",
+          "name": "NoPendingProtocolFee",
           "value": 68
         },
         {
-          "doc": "`set_service_open_lease_limit` was given `Some(0)`; pass `None` to clear\\nthe cap or a positive limit to set it.",
-          "name": "InvalidOpenLeaseLimit",
+          "doc": "A pending protocol fee change cannot execute before its delay elapses.",
+          "name": "ProtocolFeeDelayNotElapsed",
           "value": 69
+        },
+        {
+          "doc": "The open-lease limit must be positive when set.",
+          "name": "InvalidOpenLeaseLimit",
+          "value": 70
+        },
+        {
+          "doc": "The consumer already holds the configured open-lease limit.",
+          "name": "OpenLeaseLimitExceeded",
+          "value": 71
+        },
+        {
+          "doc": "An attestation's validity window exceeds the maximum allowed duration.",
+          "name": "AttestationValidityTooLong",
+          "value": 72
         }
       ]
     }

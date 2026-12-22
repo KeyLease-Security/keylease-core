@@ -92,6 +92,50 @@ pub struct ProtocolFeeSet {
     pub fee_recipient: Option<Address>,
 }
 
+/// Emitted when the admin proposes a timelocked protocol fee change.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolFeeProposed {
+    /// Payload schema version.
+    pub schema_version: u32,
+    /// Admin that proposed the change.
+    pub admin: Address,
+    /// Proposed fee in basis points.
+    pub fee_bps: u32,
+    /// Proposed fee recipient.
+    pub fee_recipient: Option<Address>,
+    /// Earliest ledger timestamp at which the proposal may execute.
+    pub execute_after: u64,
+}
+
+/// Emitted when the admin cancels a pending protocol fee change.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolFeeCanceled {
+    /// Payload schema version.
+    pub schema_version: u32,
+    /// Admin that cancelled the proposal.
+    pub admin: Address,
+    /// Cancelled fee in basis points.
+    pub fee_bps: u32,
+    /// Cancelled fee recipient.
+    pub fee_recipient: Option<Address>,
+}
+
+/// Emitted when a timelocked protocol fee change executes.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolFeeExecuted {
+    /// Payload schema version.
+    pub schema_version: u32,
+    /// Admin that executed the proposal.
+    pub admin: Address,
+    /// Active fee in basis points.
+    pub fee_bps: u32,
+    /// Active fee recipient.
+    pub fee_recipient: Option<Address>,
+}
+
 /// Emitted when the admin sets or clears the cap on total escrowed value.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]

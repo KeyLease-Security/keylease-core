@@ -1029,7 +1029,8 @@ separately) so the script also runs `finalize_settlement` once
    without waiting for `duration_secs` to expire.
 5. **Build and sign `usage_attestation_message`.** Encodes the canonical
    89-byte big-endian message:
-   `b"keylease/usage-attestation/v2" || contract_id (32 bytes) || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)`
+   `b"keylease/usage-attestation/v2" || contract_id (32 bytes) || lease_id (u64)`
+   `|| service_id (u64) || verified_calls (u32) || valid_until (u64)`
    and signs the raw bytes with Ed25519 (no pre-hashing).
 6. **Submit `settle_lease_attested`.** Passes the `UsageAttestation` JSON
    payload (`lease_id`, `service_id`, `verified_calls`, `valid_until`,

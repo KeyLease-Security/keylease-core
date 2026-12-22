@@ -113,10 +113,10 @@ take more than it is owed, and it cannot prevent the consumer's refund.
 
 ## Emergency pause scope
 
-`pause` is deliberately narrow. While it is set, exactly four entry points
-return `ContractPaused` (**error 44**): `register_service`,
-`set_service_active`, `create_lease`, and `create_lease_for`. A lease deposit
-cannot be transferred by either creation path while paused. Every other
+`pause` blocks new commitments and ownership/attestor changes. While it is set,
+`register_service`, all four lease creation variants, `set_service_active`,
+`update_service`, both attestor setters, direct/proposed lease transfers and
+lease-transfer acceptance return `ContractPaused` (**error 44**). Every other
 exported entry point remains subject to its usual authorization and validation
 rules; the complete API-by-API coverage is in the
 [contract reference](contract-reference.md#pause-coverage-for-every-entry-point).
@@ -157,6 +157,24 @@ violation.
   path for its entire TTL; a proposed settlement freezes that ownership.
 
 ## Design decisions: token transfers and protocol fees
+
+### Escrow token lock
+
+`set_token` may change the configured SEP-41 token only after every lease is
+settled or revoked and no pending settlement remains. It rejects an attempted
+change with `EscrowTokenLocked` (67) for an active lease or a pending/challenged
+settlement. Finalized settlements and revoked leases no longer hold in-flight
+escrow, so the token may then be rotated.
+
+### Timelocked protocol fee
+
+Protocol fee changes use `propose_protocol_fee`, `cancel_protocol_fee`, and
+`execute_protocol_fee`. A proposal stores the fee, recipient, and an
+`execute_after` timestamp 24 hours after proposal; execution before that
+timestamp fails with `ProtocolFeeDelayNotElapsed` (69). Cancellation removes
+the proposal, and a replacement proposal restarts the delay. The legacy
+`set_protocol_fee` entry point is deprecated and retained for migration
+compatibility; integrations should migrate to the timelocked flow.
 
 These are the selected designs for issues #129 and #131.
 

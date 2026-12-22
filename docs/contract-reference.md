@@ -435,7 +435,10 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `pause` | `(admin: Address) -> Result<(), Error>` | Trigger an emergency pause. |
 | `unpause` | `(admin: Address) -> Result<(), Error>` | Resume normal operations after an emergency pause. |
 | `set_token` | `(admin: Address, token: Address) -> Result<(), Error>` | Configure the SEP-41 token used to escrow deposits. |
-| `set_protocol_fee` | `(admin: Address, fee_bps: u32, fee_recipient: Option<Address>) -> Result<(), Error>` | Configure the protocol fee and its recipient. |
+| `set_protocol_fee` | `(admin: Address, fee_bps: u32, fee_recipient: Option<Address>) -> Result<(), Error>` | Propose a protocol fee change. |
+| `propose_protocol_fee` | `(admin: Address, fee_bps: u32, fee_recipient: Option<Address>) -> Result<(), Error>` | Queue a protocol fee and recipient change behind a 24-hour delay. |
+| `cancel_protocol_fee` | `(admin: Address) -> Result<(), Error>` | Cancel a pending protocol fee change. |
+| `execute_protocol_fee` | `(admin: Address) -> Result<(), Error>` | Execute a protocol fee change after the mandatory delay. |
 | `propose_upgrade` | `(admin: Address, new_wasm_hash: BytesN<32>) -> Result<(), Error>` | Queue a Wasm upgrade behind the mandatory `UPGRADE_DELAY_SECS` delay. |
 | `cancel_upgrade` | `(admin: Address) -> Result<(), Error>` | Drop a pending upgrade so it can never be executed. |
 | `execute_upgrade` | `(admin: Address) -> Result<(), Error>` | Install the pending Wasm, but only once the delay has elapsed. |
@@ -476,6 +479,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `get_token` | `() -> Result<Address, Error>` | Return the configured escrow token, or `TokenNotSet`. |
 | `get_protocol_fee` | `() -> (u32, Option<Address>)` | Return the configured protocol fee in basis points and its recipient. |
 | `get_pending_upgrade` | `() -> Option<PendingUpgrade>` | Pending upgrade waiting out its delay, if one has been proposed. |
+| `get_pending_protocol_fee` | `() -> Option<PendingProtocolFee>` | Pending protocol fee change waiting out its delay, if one has been proposed. |
 | `get_pending_admin` | `() -> Option<PendingAdminTransfer>` | The pending admin transfer, if any. |
 | `get_pending_lease_transfer` | `(lease_id: u64) -> Option<PendingLeaseTransfer>` | The pending lease transfer for `lease_id`, if any. |
 | `version` | `() -> String` | Version string embedded in the Wasm by `contractmeta!`. |
@@ -485,7 +489,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `service_count` | `() -> u64` | Total number of services registered. |
 | `lease_count` | `() -> u64` | Total number of leases ever created. |
 | `get_service` | `(service_id: u64) -> Result<Service, Error>` | Fetch a registered service. |
-| `get_service_attestor` | `(service_id: u64) -> Option<BytesN<32>>` | Fetch the single-key settlement attestor configured for `service_id`, if any. |
+| `get_service_attestor` | `(service_id: u64) -> Result<Option<BytesN<32>>, Error>` | Fetch the single-key settlement attestor configured for `service_id`, if any. |
 | `get_service_attestors` | `(service_id: u64) -> Option<AttestorSet>` | Fetch the M-of-N threshold attestor configuration for `service_id`, if any. |
 | `services_for_provider` | `(provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | List the services `provider` owns, oldest first, one bounded page at a time. |
 | `is_service_retired` | `(service_id: u64) -> Result<bool, Error>` | Whether the service has been permanently retired. |
@@ -500,7 +504,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `remaining_calls` | `(lease_id: u64) -> Result<u32, Error>` | Number of calls still available on a lease (zero once settled/expired). |
 | `locked_balance` | `(lease_id: u64) -> Result<i128, Error>` | Escrow balance owed to a lease, in token stroops, at the current ledger time. |
 | `get_settlement` | `(lease_id: u64) -> Result<Settlement, Error>` | Fetch the settlement proposed for a lease. |
-| `is_paused` | `() -> bool` |  |
+| `is_paused` | `() -> bool` | Return whether the registry is currently paused. |
 | `get_services` | `(start: u64, limit: u32) -> Result<ServicePage, Error>` | One bounded page of the service catalogue, ascending by id. |
 | `get_leases` | `(start: u64, limit: u32) -> Result<LeasePage, Error>` | One bounded page of the lease record, ascending by id. |
 | `set_usage_delegate` | `(consumer: Address, lease_id: u64, delegate: Option<Address>) -> Result<(), Error>` | Grant service access to one presenter, or pass None to revoke access. |
@@ -554,14 +558,18 @@ Point the registry at the SEP-41 token used for every deposit and payout.
 - **Caller / auth:** `admin`, and `admin` must match the stored admin.
 - **Trigger:** once at setup; again only to migrate the escrow asset.
 - **Preconditions:** `token` is not the registry's own address; a new token
-  answers a read-only SEP-41 `balance(registry)` probe.
+  answers a read-only SEP-41 `balance(registry)` probe, and no lease is active
+  or unsettled.
 - **State:** sets `Token`; extends instance TTL.
 - **Events:** `escrow_token_set { admin, token }` — only when the token actually
   changes.
 - **Errors:** `NotInitialized`, `Unauthorized`, `InvalidToken`,
-  `InvalidTokenInterface`, `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+  `InvalidTokenInterface`, `EscrowTokenLocked`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
 - **Notes:** the native Stellar Asset Contract (SAC) is the usual value. Changing
-  the token while leases are unsettled is a migration hazard — settle first. The
+  the token is locked while any lease is live or has a pending/challenged
+  settlement. Settled or revoked leases no longer hold escrow and do not block
+  a migration. The
   registry's own address is rejected with `InvalidToken` before any storage
   write, so escrow calls can never re-enter the registry through the token
   interface. Before a new token is stored, `set_token` calls
@@ -589,7 +597,9 @@ pub fn set_protocol_fee(
 ) -> Result<(), Error>
 ```
 
-Configure the protocol fee charged on provider earnings, and its recipient.
+Deprecated compatibility entry point. It is retained for migration; new
+integrations should use `propose_protocol_fee` so a fee change has a public
+24-hour warning period.
 
 - **Caller / auth:** `admin`, and `admin` must match the stored admin.
 - **Preconditions:** `fee_bps ≤ MAX_PROTOCOL_FEE_BPS` (1,000 bps = 10%). A
@@ -604,6 +614,34 @@ Configure the protocol fee charged on provider earnings, and its recipient.
   locked when `settle_lease` proposes a split, so changing it later does not
   alter a settlement already inside its challenge window. The fee is never
   charged on a revoked lease or on the unused consumer refund.
+
+### `propose_protocol_fee`
+
+```rust
+pub fn propose_protocol_fee(env: Env, admin: Address, fee_bps: u32,
+                            fee_recipient: Option<Address>) -> Result<(), Error>
+```
+
+Queues a fee and recipient change for 24 hours. A new proposal replaces the
+pending proposal and restarts the delay.
+
+- **State:** stores `PendingProtocolFee` with `fee_bps`, `fee_recipient`, and
+  `execute_after`.
+- **Events:** `protocol_fee_proposed { schema_version, admin, fee_bps,
+  fee_recipient, execute_after }`.
+- **Errors:** the same validation errors as `set_protocol_fee`,
+  plus `SchemaMigrationRequired` / `SchemaVersionUnsupported`.
+
+### `cancel_protocol_fee`
+
+Cancels the pending fee proposal. It emits `protocol_fee_canceled` and fails
+with `NoPendingProtocolFee` when no proposal exists.
+
+### `execute_protocol_fee`
+
+Applies a pending fee proposal only at or after `execute_after`. Execution
+before the delay fails with `ProtocolFeeDelayNotElapsed`; execution emits
+`protocol_fee_executed`.
 
 ### `set_escrow_cap`
 
@@ -819,11 +857,12 @@ active flag, or transfer a lease deposit.
 
 | Pause behavior | Entry points | Token movement while paused | Pause-specific error |
 | --- | --- | --- | --- |
-| Blocked | `register_service`, `set_service_active`, `create_lease`, `create_lease_for` | None; lease creation is rejected before token transfer. | `ContractPaused` (44) |
+| Blocked — new commitments | `register_service`, `create_lease`, `create_lease_with_reference`, `create_lease_for`, `create_lease_for_with_reference` | None; lease creation is rejected before token transfer. | `ContractPaused` (44) |
+| Blocked — service and ownership changes | `set_service_active`, `update_service`, `set_service_attestor`, `set_service_attestors`, `transfer_lease`, `propose_lease_transfer`, `accept_lease_transfer` | None. Pending transfer cancellation remains available. | `ContractPaused` (44) |
 | Emergency control | `pause`, `unpause` | None. | None |
 | Registry and upgrade administration | `init`, `set_token`, `set_protocol_fee`, `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`, `propose_admin`, `cancel_admin_transfer`, `accept_admin` | None. | None |
-| Service changes | `update_service`, `set_service_attestor` | None. | None |
-| Lease requests and records | `set_usage_delegate`, `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `transfer_lease`, `settle_lease`, `settle_lease_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
+| Service changes allowed | `set_service_limits`, `set_usage_delegate`, `retire_service` | None. | None |
+| Lease requests and records allowed | `cancel_lease_transfer`, `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `settle_lease`, `settle_lease_attested`, `settle_lease_threshold_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
 | Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease`, `revoke_expired_leases` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
 | Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
 | Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_protocol_constants`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `preview_settlement`, `preview_early_cancel`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases`, `lease_statuses`, `get_cancel_request` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
@@ -1932,6 +1971,7 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `get_pending_lease_transfer` | `(env, lease_id: u64) -> Option<PendingLeaseTransfer>` | pending lease transfer, including an expired one, else `None` |
 | `get_token` | `(env) -> Result<Address, Error>` | escrow token, else `TokenNotSet` |
 | `get_protocol_fee` | `(env) -> (u32, Option<Address>)` | configured fee in basis points and its recipient; absent configuration reads `(0, None)` |
+| `get_pending_protocol_fee` | `(env) -> Option<PendingProtocolFee>` | pending protocol fee change, including an expired one, else `None` |
 | `get_protocol_constants` | `(env) -> ProtocolConstants` | all public timing, bound and fee constants compiled into the running Wasm |
 | `get_pending_upgrade` | `(env) -> Option<PendingUpgrade>` | queued hash and execution ledger, if any |
 | `version` | `(env) -> String` | version embedded by `contractmeta!` |
@@ -2114,6 +2154,9 @@ because topics are positional and indexers filter on them.
 | `registry_initialized` | — | `schema_version`, `admin` |
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
 | `protocol_fee_set` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
+| `protocol_fee_proposed` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient`, `execute_after` |
+| `protocol_fee_canceled` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
+| `protocol_fee_executed` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
 | `escrow_cap_set` | — | `schema_version`, `admin`, `cap` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
@@ -2620,9 +2663,12 @@ table together.
 | 64 | `ServiceRetired` | The provider retired the service, so it can no longer be used for new leases. |
 | 65 | `EscrowCapExceeded` | Creating the lease would push the total escrowed value above the admin-configured cap set with `set_escrow_cap`. |
 | 66 | `InvalidEscrowCap` | `set_escrow_cap` was given a non-positive cap, or one below the value already locked in escrow. |
-| 67 | `AttestationValidityTooLong` | The attestation's `valid_until` is more than `MAX_ATTESTATION_VALIDITY_SECS` ahead of ledger time. |
-| 68 | `OpenLeaseLimitExceeded` | The consumer already holds the service's configured maximum number of unsettled leases. |
-| 69 | `InvalidOpenLeaseLimit` | `set_service_open_lease_limit` was given `Some(0)`; pass `None` to clear the cap or a positive limit. |
+| 67 | `EscrowTokenLocked` | The escrow token cannot be changed while any lease is unsettled or a settlement remains pending. |
+| 68 | `NoPendingProtocolFee` | No protocol fee change is pending. |
+| 69 | `ProtocolFeeDelayNotElapsed` | A pending protocol fee change cannot execute before its delay elapses. |
+| 70 | `InvalidOpenLeaseLimit` | The open-lease limit must be positive when set. |
+| 71 | `OpenLeaseLimitExceeded` | The consumer already holds the configured open-lease limit. |
+| 72 | `AttestationValidityTooLong` | An attestation's validity window exceeds the maximum allowed duration. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI
