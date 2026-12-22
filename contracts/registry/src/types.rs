@@ -276,6 +276,24 @@ impl LeaseStatus {
     }
 }
 
+/// One entry of a batch lease status read, as returned by
+/// [`crate::KeyLeaseRegistry::lease_statuses`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseStatusEntry {
+    /// The lease id this entry answers, in request order.
+    pub lease_id: u64,
+    /// Lifecycle status at the current ledger time, or `None` when no lease
+    /// exists for `lease_id`.
+    pub status: Option<LeaseStatus>,
+    /// Calls still available, as returned by `remaining_calls` (`0` for an
+    /// unknown lease).
+    pub remaining_calls: u32,
+    /// State of the proposed settlement: `Pending` or `Challenged` while the
+    /// funds are held, `Finalized` once released, `None` when nothing was
+    /// proposed (or the lease is unknown).
+    pub settlement_state: Option<SettlementState>,
+}
 /// A read-only snapshot of a lease and its derived admission state.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]

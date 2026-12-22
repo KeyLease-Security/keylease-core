@@ -1356,6 +1356,12 @@ pub fn remove_cancel_request(env: &Env, lease_id: u64) {
         .remove(&DataKey::CancelRequest(lease_id));
 }
 
+/// Read a cancellation request without extending its TTL.
+pub fn peek_cancel_request(env: &Env, lease_id: u64) -> Option<CancelRequest> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CancelRequest(lease_id))
+}
 /// Read up to `limit` lease entries from `start`, ascending by id.
 ///
 /// Same bounded-window shape as [`services_page`]: the ids are `1..=
