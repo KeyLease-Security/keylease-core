@@ -228,6 +228,8 @@ refund separately.
 | Finalize races the challenge deadline | `now < challengeable_until` → `ChallengeWindowStillOpen`; at the boundary challenges are closed |
 | Admin upholds every challenge to deny payouts | On-chain `lease_challenge_resolved` events; admin should be cold/multisig; consumer and provider can both observe |
 | Attacker settles someone else's lease | `service.provider == provider` check |
+| Attacker transfers a service they do not own | `transfer_service` owner check → `Unauthorized` |
+| A provider transfer strands in-flight escrow | leases bind to `service_id`; new owner settles, consumer still revokes |
 | Attacker revokes someone else's lease | `lease.consumer == consumer` check |
 | Re-entrant token pays a balance twice | balance removed before transfer; adversarial test |
 | A receipt is reused on another lease, service or deployment | receipt binds contract, lease, service and call count |
