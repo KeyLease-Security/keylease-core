@@ -55,6 +55,7 @@ pub struct Lease {
     pub expires_at: u64,       // created_at + duration_secs
     pub locked_deposit: i128,  // rate_per_call * allocated_calls
     pub settled: bool,
+    pub reference_hash: BytesN<32>, // consumer tag; all-zero = none
 }
 ```
 
@@ -170,8 +171,11 @@ protocol fee and the consumer refund.
 By default the provider is trusted to report `verified_calls`. A provider can
 opt a service into a stronger mode with `set_service_attestor`: settlement must
 then be submitted through `settle_lease_attested` with an ed25519 signature over
-`usage_attestation_message`, which binds the lease id, service id and reported
-call count. Clearing the attestor (`None`) restores the default unsigned mode.
+`usage_attestation_message`, which binds the registry contract id, lease id,
+service id and reported call count. Early cancellations on such a service must
+use `approve_early_cancel_attested` (or `approve_early_cancel_threshold`);
+the plain `approve_early_cancel` returns `AttestationRequired`. Clearing the
+attestor (`None`) restores the default unsigned mode.
 
 ### The consumer challenge window
 
@@ -265,18 +269,33 @@ inside its challenge window.
 
 ### Transferring a lease
 
-The current consumer may hand a lease to another address with
-`transfer_lease(consumer, lease_id, new_consumer)`. The transfer is an assignment
-— the recipient does not accept — and it moves both the access right and the
-refund path, because every path reads the single `Lease.consumer` field.
+The current consumer may hand a lease to another address in two steps:
+
+1. `propose_lease_transfer(consumer, lease_id, new_consumer)` records the
+   recipient and an expiry seven days ahead. The lease stays owned and usable
+   by the current consumer, and a new proposal replaces the old one.
+2. The named `new_consumer` calls `accept_lease_transfer(new_consumer, lease_id)`
+   before the expiry. Only the named recipient can accept; the current consumer
+   may instead call `cancel_lease_transfer(consumer, lease_id)` at any time.
+
+Acceptance moves both the access right and the refund path, because every path
+reads the single `Lease.consumer` field. Propose, cancel and accept emit
+`lease_transfer_proposed`, `lease_transfer_canceled` and
+`lease_transfer_accepted`. A wrong accepter fails with `Unauthorized`; an
+expired proposal fails with `LeaseTransferExpired`; a replayed acceptance fails
+with `NoPendingLeaseTransfer`. Settlement or early-cancellation approval clears
+the proposal, and revocation leaves it inert (`LeaseNotTransferable`).
+
+The direct `transfer_lease(consumer, lease_id, new_consumer)` entry point remains
+as an immediate alternative for a verified recipient. It does not require the
+recipient's acceptance, emits `lease_transferred { lease_id, from, to }`, and
+clears any pending proposal.
 
 - Only an unsettled, unrevoked lease can be transferred (`LeaseNotTransferable`).
 - Self-transfers are rejected (`InvalidConsumer`).
 - An expired but unsettled lease may be transferred: access has lapsed, but the
   refund claim still belongs to the consumer and can change hands until the
   provider settles or the consumer revokes.
-- A transfer emits `lease_transferred { lease_id, from, to }`, which indexers use
-  to keep an ownership projection current.
 - Providers must treat `lease.consumer` as mutable: a stale cache can keep
   admitting the previous owner, so re-read on an ownership mismatch.
 
@@ -694,6 +713,30 @@ takes a `service_id` and extends one record without loading it, and finding the
 index key means reading the record — the cost it exists to avoid. A provider that
 needs a durable index across months of inactivity is the case an explicit index
 bump would serve, and it is not implemented here.
+
+### Consumer lease discovery
+
+`leases_for_consumer(consumer, after, limit)` returns a bounded page of lease
+ids in ascending creation order. `limit` must be between 1 and `MAX_PAGE_SIZE`;
+`after` is the zero-based position in that consumer's append-only index, and
+the response's `next` value is the cursor for the following page. `done` means
+the index has no more entries. A page may contain fewer current lease ids than
+its requested limit because transferred leases remain as stale entries in the
+former owner's index; the read filters those against `Lease.consumer` and
+advances `next` across every inspected entry. The new owner sees the transferred
+lease in their own index. As with provider pages, this read does not extend TTLs.
+
+### Permanent service retirement
+
+The service provider can call `retire_service` once a listing must be shut down
+permanently. Retirement pauses the service and stores a separate permanent
+marker, leaving the existing `Service` storage shape unchanged. `is_service_retired`
+exposes that state. Retired services reject activation, service configuration
+updates and new leases; the provider cannot reactivate or reconfigure one.
+Leases created before retirement retain their normal settlement, challenge,
+cancellation and consumer refund paths. The `service_retired` event records the
+service id, provider and event schema version. Repeating retirement is an
+idempotent success and republishes the event.
 
 ## Read next
 

@@ -1,8 +1,7 @@
 # Design note — Revenue splits across multiple providers (#133)
 
-> **Status:** Proposed — **awaiting maintainer approval**. No contract code is
-> changed by this note. Per [CONTRIBUTING](https://github.com/KeyLease-Security/keylease-core/blob/main/CONTRIBUTING.md),
-> a maintainer must approve this design before implementation begins.
+> **Status:** Draft — not yet implemented. No contract code on `main` implements
+> this note; it remains a proposal for maintainer review.
 >
 > **Issue:** [#133 — Allow revenue splits across multiple providers](https://github.com/KeyLease-Security/keylease-core/issues/133)
 > **Target release:** v0.3.0 · **Touches:** `lib.rs`, `types.rs`, `storage.rs`, `events.rs`, `errors.rs`

@@ -99,20 +99,24 @@ take more than it is owed, and it cannot prevent the consumer's refund.
 17. **Every mutation is observable.** Each transition emits a typed Soroban event
     with no secret material in it.
 18. **Only the current consumer can transfer, and never after settlement.**
-    `transfer_lease` rewrites the single `Lease.consumer` field, so access and the
-    refund path always belong to the same address (`Unauthorized`,
-    `LeaseNotTransferable`, `InvalidConsumer`). A pending early-cancellation
-    request is cleared so the previous owner cannot trigger a payout.
+    `propose_lease_transfer` records a recipient and expiry without moving
+    ownership; only that recipient can `accept_lease_transfer` before expiry,
+    and the current consumer can cancel or replace the proposal. Acceptance and
+    the direct `transfer_lease` alternative rewrite the single `Lease.consumer`
+    field, so access and the refund path always belong to the same address
+    (`Unauthorized`, `LeaseNotTransferable`, `InvalidConsumer`). A pending
+    early-cancellation request is cleared so the previous owner cannot trigger a
+    payout.
 19. **The admin role changes hands only with both signatures.** `propose_admin`
     needs the current admin, `accept_admin` needs the proposed address, and a
     proposal expires after `ADMIN_TRANSFER_WINDOW_SECS` (7 days).
 
 ## Emergency pause scope
 
-`pause` is deliberately narrow. While it is set, exactly four entry points
-return `ContractPaused` (**error 44**): `register_service`,
-`set_service_active`, `create_lease`, and `create_lease_for`. A lease deposit
-cannot be transferred by either creation path while paused. Every other
+`pause` blocks new commitments and ownership/attestor changes. While it is set,
+`register_service`, all four lease creation variants, `set_service_active`,
+`update_service`, both attestor setters, direct/proposed lease transfers and
+lease-transfer acceptance return `ContractPaused` (**error 44**). Every other
 exported entry point remains subject to its usual authorization and validation
 rules; the complete API-by-API coverage is in the
 [contract reference](contract-reference.md#pause-coverage-for-every-entry-point).
@@ -154,6 +158,24 @@ violation.
 
 ## Design decisions: token transfers and protocol fees
 
+### Escrow token lock
+
+`set_token` may change the configured SEP-41 token only after every lease is
+settled or revoked and no pending settlement remains. It rejects an attempted
+change with `EscrowTokenLocked` (67) for an active lease or a pending/challenged
+settlement. Finalized settlements and revoked leases no longer hold in-flight
+escrow, so the token may then be rotated.
+
+### Timelocked protocol fee
+
+Protocol fee changes use `propose_protocol_fee`, `cancel_protocol_fee`, and
+`execute_protocol_fee`. A proposal stores the fee, recipient, and an
+`execute_after` timestamp 24 hours after proposal; execution before that
+timestamp fails with `ProtocolFeeDelayNotElapsed` (69). Cancellation removes
+the proposal, and a replacement proposal restarts the delay. The legacy
+`set_protocol_fee` entry point is deprecated and retained for migration
+compatibility; integrations should migrate to the timelocked flow.
+
 These are the selected designs for issues #129 and #131.
 
 ### #129 — fee-on-transfer token behavior
@@ -173,10 +195,12 @@ Two strategies were considered:
   settlement or refund is partially recorded.
 
 The registry uses the second strategy. Checks run on every inbound and
-outbound transfer, rather than only when `set_token` is called: configuration
-cannot safely probe a token without moving user funds, and a token's behavior
-could change after configuration. Fee-on-transfer tokens are therefore not
-supported; administrators must choose a token with exact transfer semantics.
+outbound transfer. `set_token` also calls a read-only `balance(registry)` probe
+and rejects an address that does not answer its token interface, but that probe
+moves no tokens and only proves the read path exists: it cannot establish exact
+transfer semantics, and a token's behavior could change after configuration.
+Fee-on-transfer tokens are therefore not supported; administrators must choose
+a token with exact transfer semantics.
 The guarantee depends on the token's `balance` implementation being truthful
 and stable during the check. It cannot defend against arbitrary malicious
 tokens that lie, rebase outside transfers, or otherwise break SEP-41 behavior.
@@ -251,6 +275,90 @@ refund separately.
 | Silent logic change on upgrade | 24h delay + admin-only execution, emits `upgrade_proposed`/`contract_upgraded`, `contractmeta!` exposes the version |
 | Upgrade installs code that misreads the stored layout | Storage schema stamp; state-changing calls stop (`SchemaMigrationRequired`) until an explicit, bounded `migrate` |
 | Downgrade to code that cannot read newer data | Stopped with `SchemaVersionUnsupported`; `migrate` refuses, only re-upgrading resumes |
+
+## Threat-model matrix (state-changing entry points)
+
+Every state-changing entry point is listed below with the caller it authorizes,
+the adversary it is written against, the check that enforces the boundary, and
+the test that covers it. Test names link to the source file. Read-only views are
+omitted because they move no funds and require no authorization.
+Permissionless entry points (`finalize_settlement`, `bump_*`) are listed with
+`any caller` as the actor: they can be invoked by anyone, but they only act on
+state already recorded on chain.
+
+| Entry point | Authorized actor | Adversary considered | Enforced check | Covering test |
+| --- | --- | --- | --- | --- |
+| `init` | admin (once) | second initializer / wrong admin | `AlreadyInitialized` + `admin.require_auth()` | [`test_init_configures_admin_and_token`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `pause` | admin | non-admin pause | `Unauthorized` | [`test_pause_and_unpause_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `unpause` | admin | non-admin unpause | `Unauthorized` | [`test_pause_and_unpause_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `set_token` | admin | non-admin token swap; self-reference; non-token address | `Unauthorized` / `InvalidToken` / `InvalidTokenInterface` | [`test_set_token_is_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs), [`test_set_token_rejects_registry_self_reference`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs), [`test_set_token_rejects_non_token_contract`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `set_protocol_fee` | admin | non-admin fee change; over-cap fee; missing recipient | `Unauthorized` / `FeeTooHigh` / `FeeRecipientRequired` | gap — no dedicated unauthorized-caller test |
+| `propose_upgrade` | admin | non-admin upgrade | `Unauthorized` | [`test_upgrade_entry_points_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `cancel_upgrade` | admin | non-admin cancel | `Unauthorized` | [`test_upgrade_entry_points_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `execute_upgrade` | admin | non-admin execute; early execute | `Unauthorized` / `UpgradeDelayNotElapsed` | [`test_upgrade_entry_points_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `migrate` | admin | non-admin migrate | `Unauthorized` | [`test_migrate_is_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `propose_admin` | admin | non-admin rotation | `Unauthorized` | [`test_propose_admin_is_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `cancel_admin_transfer` | admin | non-admin cancel | `Unauthorized` | [`test_cancel_admin_transfer_is_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `accept_admin` | proposed admin | wrong successor; expired proposal | `Unauthorized` / `NoPendingAdminTransfer` / `AdminTransferExpired` | [`test_accept_admin_without_proposal_is_rejected`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `register_service` | provider | non-provider listing; paused registry; bad rate/hash | `provider.require_auth()` / `ContractPaused` / `InvalidRate` / `RateTooHigh` / `InvalidEndpointHash` | gap — no dedicated unauthorized-caller test |
+| `set_service_active` | owning provider | other provider toggle | `Unauthorized` | [`test_set_service_active_is_provider_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `update_service` | owning provider | other provider update | `Unauthorized` | [`test_update_service_is_provider_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `set_service_attestor` | owning provider | other provider attestor change | `Unauthorized` | [`test_set_service_attestor_rejects_non_provider_and_unknown_service_without_event`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `set_service_attestors` | owning provider | other provider threshold change | `Unauthorized` | gap — no dedicated unauthorized-caller test |
+| `set_service_limits` | owning provider | other provider limits change | `Unauthorized` | gap — no dedicated unauthorized-caller test |
+| `create_lease` | consumer | delegate without consumer auth; paused registry; over-cap deposit | `consumer.require_auth()` / `ContractPaused` / `DepositTooLarge` | [`test_create_lease_locks_deposit_and_records_terms`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `create_lease_with_reference` | consumer | same as `create_lease` | same as `create_lease` | gap — no dedicated unauthorized-caller test |
+| `create_lease_for` | consumer + delegate | delegate alone; consumer alone | both `require_auth()` | gap — no dedicated unauthorized-caller test |
+| `create_lease_for_with_reference` | consumer + delegate | same as `create_lease_for` | same as `create_lease_for` | gap — no dedicated unauthorized-caller test |
+| `request_early_cancel` | consumer (lease owner) | non-owner request | `Unauthorized` | gap — no dedicated unauthorized-caller test |
+| `withdraw_early_cancel` | consumer (lease owner) | non-owner withdraw | `Unauthorized` | [`test_consumer_can_withdraw_early_cancel`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `reject_early_cancel` | owning provider | non-owner reject | `Unauthorized` | gap — no dedicated unauthorized-caller test |
+| `approve_early_cancel` | owning provider | non-owner approve | `Unauthorized` | gap — no dedicated unauthorized-caller test |
+| `set_usage_delegate` | consumer (lease owner) | non-owner delegate change | `Unauthorized` | gap — no dedicated unauthorized-caller test |
+| `transfer_lease` | current consumer | non-owner transfer; transfer after settle | `Unauthorized` / `LeaseNotTransferable` | gap — no dedicated unauthorized-caller test |
+| `settle_lease` | owning provider | other provider settle | `Unauthorized` | [`test_only_owning_provider_can_settle`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `settle_lease_attested` | owning provider | other provider settle; bad signature | `Unauthorized` / attestation verification | gap — no dedicated unauthorized-caller test |
+| `settle_lease_threshold_attested` | owning provider | other provider settle; insufficient signatures | `Unauthorized` / threshold verification | gap — no dedicated unauthorized-caller test |
+| `finalize_settlement` | any caller | none (acts on recorded split) | state checks only | [`test_finalize_settlement_after_cancel_challenge_at_window_boundary`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `finalize_settlements` | any caller | none (acts on recorded split) | state checks only; batch limits | [`test_finalize_settlements_validates_every_id_before_moving_funds`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `challenge_settlement` | consumer (lease owner) | non-owner challenge | `Unauthorized` | gap — no dedicated unauthorized-caller test |
+| `cancel_challenge` | consumer (lease owner) | non-owner cancel | `Unauthorized` | [`test_consumer_can_cancel_challenge`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `resolve_challenge` | admin | non-admin resolve | `Unauthorized` | [`test_resolution_is_admin_only_and_needs_a_challenge`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `revoke_expired_lease` | consumer (lease owner) | non-owner revoke; early revoke | `Unauthorized` / `LeaseNotExpired` / `RevokeWindowNotElapsed` | gap — no dedicated unauthorized-caller test |
+| `revoke_expired_leases` | consumer (lease owner) | non-owner batch revoke | `Unauthorized` | gap — no dedicated unauthorized-caller test |
+| `bump_service` | any caller | none (extends TTL, caller pays rent) | existence check | [`test_bump_service_rejects_an_unknown_service`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `bump_services` | any caller | none (extends TTL, caller pays rent) | batch limits | [`test_bump_services_extends_all_and_is_atomic_on_error`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `bump_lease` | any caller | none (extends TTL, caller pays rent) | existence / settled check | [`test_bump_lease_needs_no_authorization`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+
+### Uncovered gaps
+
+The following state-changing entry points have **no dedicated unauthorized-caller
+test** in `contracts/registry/src/test.rs`. They are guarded by `require_auth()`
+in the contract code, but a regression that dropped the check would not be caught
+by the suite today:
+
+- `set_protocol_fee`
+- `register_service`
+- `set_service_attestors`
+- `set_service_limits`
+- `create_lease_with_reference`
+- `create_lease_for`
+- `create_lease_for_with_reference`
+- `request_early_cancel`
+- `reject_early_cancel`
+- `approve_early_cancel`
+- `set_usage_delegate`
+- `transfer_lease`
+- `settle_lease_attested`
+- `settle_lease_threshold_attested`
+- `challenge_settlement`
+- `revoke_expired_lease`
+- `revoke_expired_leases`
+
+`accept_admin` is covered by a proposal-state test rather than an
+unauthorized-caller test. Adding one adversarial case per gap is tracked as
+follow-up work; see [the developer guide](developer-guide.md) for the expected
+shape of such a test.
 
 ## Running with a multisig admin
 
@@ -422,9 +530,14 @@ These remaining limitations are stated rather than hidden.
 - **Early cancellation still depends on the provider.** A consumer cannot exit
   early unilaterally; an unanswered request leaves the lease active until expiry
   and the normal revoke path. There is no penalty scheme.
-- **Lease transfers are final.** The recipient does not need to accept a
-  transfer, and the protocol has no reversal path. A mistyped address can make
-  the lease and its refund right unreachable.
+- **Lease transfers are final.** Use the two-step
+  `propose_lease_transfer` / `accept_lease_transfer` flow so a mistyped address
+  never receives the lease: only the named recipient can accept, before the
+  7-day expiry. The direct `transfer_lease` entry point remains as an immediate
+  alternative for verified recipients, but it is a final assignment with no
+  acceptance step and no reversal path, so a mistyped address there can still
+  make the lease and its refund right unreachable. Settlement or revocation
+  during a pending proposal makes it unacceptable.
 - **The contract has not been audited.** Do not escrow mainnet value you would be
   unhappy to lose.
 

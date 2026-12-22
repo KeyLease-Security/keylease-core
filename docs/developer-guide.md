@@ -81,7 +81,7 @@ It covers argument parsing, the mainnet guard, `--dry-run` plans and the
 | `contracts/registry/src/errors.rs` | Stable `Error` codes (never reuse a number). |
 | `contracts/registry/src/test.rs` | Lifecycle, SAC, events, upgrade and re-entrancy tests. |
 | `contracts/mock_token/` | Test/sandbox SEP-41 token. |
-| `scripts/deploy-testnet.sh` | Sequential testnet deploy and upgrade. |
+| `scripts/deploy-testnet.sh` | Sequential testnet deploy. Upgrades use `scripts/upgrade.sh`. |
 | `scripts/sandbox-local.sh` | Local-network sandbox: deploy, write `.env.sandbox`, tear down. |
 | `scripts/check-no-std.sh` | Checks the release Wasm is built without `std` and crates forbid `unsafe`. |
 | `scripts/check-release.sh` | Verifies version, release notes, changelog, clean tree, and optional Wasm checksums before tagging. |
@@ -121,6 +121,38 @@ Never commit secret seeds. `.env` is gitignored.
    [`docs/contract-reference.md`](contract-reference.md).
 7. If the change adds or modifies exported functions, events, or error
    discriminants, update the ABI snapshot (see [ABI snapshot](#abi-snapshot)).
+
+## Event schema changes
+
+Events are part of the ABI. The full policy and the indexer branching example are
+in [Integration — Event schema policy](integration.md#event-schema-evolution-and-deprecation-policy).
+
+- `EVENT_SCHEMA_VERSION` in `events.rs` and the `eventSchemaVersion` literal in
+  `lib.rs` `contractmeta!` must match. Bump both when an existing event payload
+  adds a field. Update the `SUPPORTED_EVENT_SCHEMA_VERSION` constant in
+  `examples/indexer`, the contract reference, the release compatibility matrix
+  and the release notes in the same PR.
+- Do not bump the version for a new event type, an internal logic change, an
+  error code, a storage change or a release version change. Existing payloads
+  have not changed.
+- Never remove, rename or retype a payload field, and never change a topic name,
+  position or count. Topics are frozen filter keys. Add a new field or a new
+  event instead.
+- Never rename an event in place. Emit the replacement alongside the old event
+  for at least one minor release, mark the old event deprecated in this page and
+  the contract reference, and call out the removal in `CHANGELOG.md` and the
+  release notes. Never reuse the old name or its topic positions for another
+  meaning.
+- Old schema versions stay supported for read indefinitely. Indexers must accept
+  `schema_version` 0 through their supported maximum and quarantine newer
+  versions instead of dropping them.
+- Event tests that guard this are
+  `test_init_event_is_versioned_on_the_wire`,
+  `test_service_and_lease_events_are_versioned`,
+  `test_revoke_event_is_versioned`,
+  `test_schema_version_is_payload_only_topics_stay_put` and
+  `test_lease_created_event_topics_and_payload_are_exact` in
+  `contracts/registry/src/test.rs`.
 
 ## Code standards
 
@@ -347,6 +379,15 @@ feeds.
 | Signer addresses | admin, provider, demo consumer, escrow token | Testnet table |
 | Source revision | the tag cut in step 4 | Testnet table, "Deployed from" |
 | CycloneDX SBOM | `sbom-cyclonedx` artifact of the tagged CI run | release notes "Artifacts" link |
+
+Also add or update the release's row in the
+[Release compatibility matrix](deployments.md#release-compatibility-matrix) in
+`docs/deployments.md`. Record the workspace version from `Cargo.toml`, the Wasm
+hash from the deployment record (or `Not recorded` when no deployment lists
+one), the storage schema from `SCHEMA_VERSION` and `schema_version()`, the event
+schema from `EVENT_SCHEMA_VERSION` and the `eventSchemaVersion` metadata, and
+the migration requirement from the release notes. Do not guess a value that the
+release notes and deployment record do not record.
 
 The built digest and the on-chain hash are the same value only if the build is
 reproducible: check out the tag, run

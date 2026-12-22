@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use stellar_xdr::curr::{Limits, ReadXdr, ScAddress, ScMap, ScMapEntry, ScVal};
 
 /// Latest event payload `schema_version` understood by this indexer.
-pub const SUPPORTED_EVENT_SCHEMA_VERSION: u32 = 1;
+pub const SUPPORTED_EVENT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

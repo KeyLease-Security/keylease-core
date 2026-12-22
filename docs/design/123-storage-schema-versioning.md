@@ -1,9 +1,6 @@
 # Design note — Storage schema versioning and safe upgrades (#123)
 
-> **Status:** Proposed — **awaiting maintainer approval**. Per
-> [CONTRIBUTING](https://github.com/KeyLease-Security/keylease-core/blob/main/CONTRIBUTING.md),
-> a maintainer must approve this design; the accompanying PR implements it so
-> the review can happen against working code and tests.
+> **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 >
 > **Issue:** [#123 — Version the storage schema and reject unsafe upgrades](https://github.com/KeyLease-Security/keylease-core/issues/123)
 > **Touches:** `storage.rs`, `lib.rs`, `errors.rs`, `events.rs`, `scripts/deploy-testnet.sh`

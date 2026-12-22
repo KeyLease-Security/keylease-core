@@ -67,7 +67,7 @@ A provider should implement these steps, in order, and fail closed at every one:
    lease running).
 
 Step 5's local counter is an optimisation, not the source of truth. On-chain
-`allocated_calls × rate_per_call` bounds what the provider can ever be paid, so a
+`allocated_calls x rate_per_call` bounds what the provider can ever be paid, so a
 tampered counter can only make the provider charge **less**. It can never
 over-charge the consumer.
 
@@ -335,6 +335,67 @@ The read views require no authorization, so simulation is enough — a provider
 never needs a Stellar secret key to verify a lease. That is deliberate:
 compromising an enforcement tier does not compromise escrowed funds.
 
+### Verifying a lease in TypeScript
+
+[The `verify-lease.ts` consumer example](
+https://github.com/KeyLease-Security/keylease-core/blob/main/examples/consumer/verify-lease.ts
+) is a runnable Testnet example. It takes the address your SEP-10 flow proved, reads the
+lease and service over Soroban RPC, checks `settled`, `expires_at`, ownership,
+`service_id` binding, service status and remaining quota, and fails closed when
+the RPC is unreachable. The core check is:
+
+```ts
+// `server` and `readLease` come from the snippet above.
+// sep10Address is the address proven by SEP-10, never a client-typed field.
+export async function verifyLease(
+  leaseId: bigint,
+  expectedServiceId: bigint,
+  sep10Address: string,
+) {
+  if (!/^[GC][A-Z2-7]{55}$/.test(sep10Address)) {
+    return { allowed: false as const, status: 403, reason: 'no SEP-10 address' };
+  }
+  try {
+    const lease = await readLease(leaseId);
+    // Ledger time, not the host clock.
+    const latest = await server.getLatestLedger();
+    const ledgerTime = BigInt(latest.closeTime);
+
+    if (lease.settled) {
+      return { allowed: false as const, status: 403, reason: 'settled' };
+    }
+    if (ledgerTime >= lease.expires_at) {
+      return { allowed: false as const, status: 403, reason: 'expired' };
+    }
+    if (lease.consumer !== sep10Address) {
+      return { allowed: false as const, status: 403, reason: 'not owner' };
+    }
+    if (lease.service_id !== expectedServiceId) {
+      return { allowed: false as const, status: 403, reason: 'wrong service' };
+    }
+    return { allowed: true as const, lease };
+  } catch {
+    // An unreachable RPC or missing lease is a deny, never an allow.
+    return { allowed: false as const, status: 503, reason: 'rpc unavailable' };
+  }
+}
+```
+
+Run the full example against Testnet:
+
+```bash
+npm install @stellar/stellar-sdk tsx
+KEYLEASE_CONTRACT_ID=<C...> \
+KEYLEASE_SERVICE_ID=<service id this endpoint sells> \
+KEYLEASE_LEASE_ID=<lease id> \
+SEP10_AUTHENTICATED_ADDRESS=<address proven by SEP-10> \
+npx tsx examples/consumer/verify-lease.ts
+```
+
+The full example also reads `get_service`. If your deployment supports usage
+delegates, accept the current `get_usage_delegate(lease_id)` address at the same
+ledger state as the owner; the delegate has access but never the refund path.
+
 ## Following the event stream
 
 For accounting, dashboards and settlement automation, subscribe to the contract's
@@ -513,22 +574,59 @@ Every id you can filter on is in the table above; event names, topics and payloa
 fields are part of the ABI and are listed in the
 [contract reference](contract-reference.md#events).
 
-### Event schema version
+<!-- markdownlint-disable MD033 -->
+<a id="event-schema-version"></a>
+<!-- markdownlint-enable MD033 -->
+
+### Event schema evolution and deprecation policy
 
 Every payload includes a `schema_version` key (`u32`), and the contract also
 publishes it as on-chain metadata under `eventSchemaVersion`. The number
-describes the **event schema**, not the release: `version` moves on every deploy,
-`schema_version` only when an event gains or loses a field. Fields are added and
-never removed, renamed or retyped, and topics never change, so an old decoder
-keeps working on new events.
+describes the **event schema**, not the release: `version()` moves on every
+deploy, while `schema_version` moves only when an existing event payload
+changes. The current contract constant is `EVENT_SCHEMA_VERSION = 2` in
+`contracts/registry/src/events.rs`, matching `eventSchemaVersion = "2"` in
+`contracts/registry/src/lib.rs`.
+
+#### When the schema version must change
+
+| Change | `EVENT_SCHEMA_VERSION` | Rule |
+| --- | --- | --- |
+| Add a field to an existing event payload | **Must bump** | Append the field to the `#[contractevent]` struct. Update `eventSchemaVersion` metadata, the contract reference, release notes and indexer constants in the same change. Example: v1 to v2 appended `reference_hash` to `lease_created`. |
+| Add a new event type | **Must not bump** | Existing payloads are unchanged. Emit the new event alongside the old one where needed. Example: `service_attestor_set`, `lease_delegated` and `protocol_fee_set` did not bump the version when they were added. |
+| Remove a payload field | **Forbidden in place** | Old decoders still read the field. Introduce a replacement event or deprecation path instead; never remove a field from an event that is still emitted. |
+| Rename or retype a payload field | **Forbidden in place** | A decoder reads the old symbol key and type. Add a new field with a new key and deprecate the old one. |
+| Change a topic name, position or count | **Forbidden** | Topics are the filter key indexers hard-code. `topics` are frozen for the life of the event name; add a new event if the filter shape must change. |
+| Rename an event | **Forbidden in place** | Keep the old event name for at least one minor release, emit the new event alongside it, mark the old one deprecated in docs, and announce the change in `CHANGELOG.md` and the release notes. Never reuse the old name or its topic positions for another meaning. |
+| Change internal logic, error codes, storage or release version | **Must not bump** | These do not change the event payload shape. |
+
+A version bump therefore means exactly one thing: an existing payload may
+contain keys you do not know. Fields are added, never removed, renamed or
+retyped, and topics never move, so an old decoder keeps working on new events.
+
+#### Support window and deprecation
+
+- `schema_version` is monotonic. It never goes down, and a release must not
+  emit an older version after a newer one has shipped.
+- Old schema versions stay supported for read indefinitely: events already on
+  the ledger keep their original version, and a decoder must accept every
+  version from `0` through its supported maximum. There is no end-of-support
+  date for reading recorded history.
+- A deprecated **event name** is marked deprecated in this page and the
+  contract reference, and stays published for at least one minor release after
+  its replacement ships. It may stop being emitted in a later release, with the
+  removal called out in `CHANGELOG.md` and the release notes.
+- New event names are additive. An indexer that sees an event name it does not
+  know should ignore it for projections but record it as unhandled, so a
+  deprecation cycle cannot silently drop escrow data.
 
 Branch on the payload key, not on the contract's `version`:
 
 | Payload says | What to do |
 | --- | --- |
 | no `schema_version` key | Revision 0: an event from before versioning was introduced. Its fields are today's fields minus `schema_version`, so decode it with the current parser and ignore the missing key. |
-| `0 < schema_version <= 1` | Decode the keys you know and ignore any extra key. A payload newer than your build within the same major revision stays readable by design. |
-| `schema_version > 1` | Your decoder is behind the deployment. Store the event verbatim, surface it as unhandled, and alert — do not guess at the shape of an escrow record. |
+| `0 < schema_version <= 2` | Decode the keys you know and ignore any extra key. A payload newer than your build within the same major revision stays readable by design. |
+| `schema_version > 2` | Your decoder is behind the deployment. Store the event verbatim, surface it as unhandled, and alert — do not guess at the shape of an escrow record. |
 
 ```python
 version = payload.get("schema_version", 0)   # absent means pre-versioning
@@ -540,6 +638,38 @@ Prefer the payload key over the `eventSchemaVersion` metadata when decoding
 history: metadata describes the Wasm running *now*, while an event from an old
 ledger was emitted by the schema that was running *then*. Read the metadata once
 at startup to learn the current version, and index from there.
+
+#### Indexer branching example: `lease_created` v1 and v2
+
+Schema version 2 added `reference_hash` to `lease_created`. Version 0 and 1
+payloads omit `reference_hash`, and version 0 may also omit `rate_per_call`.
+Branch on the payload's `schema_version` so both versions land in the same
+projection:
+
+```ts
+const SUPPORTED_SCHEMA_VERSION = 2;
+
+function decodeLeaseCreated(payload: Record<string, unknown>) {
+  const version = Number(payload.schema_version ?? 0);
+  if (version > SUPPORTED_SCHEMA_VERSION) {
+    return { kind: 'quarantine' as const, version, payload };
+  }
+
+  const lease = {
+    lease_id: BigInt(payload.lease_id as string),
+    service_id: BigInt(payload.service_id as string),
+    consumer: payload.consumer as string,
+    allocated_calls: Number(payload.allocated_calls),
+    expires_at: BigInt(payload.expires_at as string),
+    locked_deposit: BigInt(payload.locked_deposit as string),
+    rate_per_call:
+      payload.rate_per_call == null ? null : BigInt(payload.rate_per_call as string),
+    // v2 adds this field; v0 and v1 omit it.
+    reference_hash: version >= 2 ? (payload.reference_hash as string) : null,
+  };
+  return { kind: 'lease_created' as const, version, lease };
+}
+```
 
 ### Resuming where you left off
 
@@ -694,6 +824,115 @@ disputed state without marking funds finalized, and `lease_settled`,
 `lease_cancelled`, and `lease_revoked` close the lease and record final payouts
 and refunds.
 
+## Archival and retention expectations
+
+Lease, settlement and event history are not permanent. Every entry has a
+bounded lifetime on the ledger, and the RPC only serves a rolling window of
+ledgers. A provider or indexer that assumes the chain remembers everything
+will silently lose state. This section states what must be kept locally, what
+can disappear, and how to rebuild.
+
+### TTL horizons by entry type
+
+The horizons below are the same as the storage table in
+[Architecture](architecture.md#storage). They are the maximum time an entry
+stays readable without another state-changing call.
+
+| Entry | Storage | Lifetime | Who keeps it alive |
+| --- | --- | --- | --- |
+| `Admin`, `Token`, `SchemaVersion`, counters | instance | about 30 days, extended on every state change | any mutating call |
+| `Service(u64)` | persistent | about 30 days | `register_service`, `set_service_active`, `bump_service` |
+| `Lease(u64)` | persistent | remaining term plus the 24-hour grace window and a one-day read buffer | `create_lease`, `settle_lease`, `revoke_expired_lease`, `bump_lease` |
+| `Settlement(u64)` | persistent | about 30 days | written by `settle_lease`, read to the same horizon |
+| `ServiceStats(u64)` | persistent | about 30 days | extended only on settlement |
+| `LeaseRevoked(u64)` | persistent | same horizon as its lease | written when a consumer reclaims |
+| `CancelRequest(u64)` | persistent | about 30 days | removed on withdraw, reject or approve |
+
+Reading a value never extends its lifetime. `get_lease`, `get_service`,
+`get_settlement` and the other views are pure: they cost instructions and no
+rent. If state must stay alive while it is only being read, call `bump_lease`
+or `bump_service`; those entry points are permissionless and only lengthen a
+lifetime, never shorten it. `bump_lease` rejects a settled lease, so a finished
+lease cannot be kept alive to grief anyone.
+
+### RPC event-window limitation
+
+A public Soroban RPC endpoint serves `getEvents` only for a rolling window of
+ledgers. The window is stated in every response as `oldestLedger` and
+`latestLedger` with their close times, so an indexer can read it instead of
+guessing. On the public Testnet RPC that window is about seven days at five
+seconds a ledger. A `stellar events --start-ledger` call older than
+`oldestLedger` is refused rather than answered with an empty list.
+
+Three consequences follow:
+
+- **Watch the trend, not the rejection.** Alert when your cursor approaches
+  `oldestLedger`; by the time the request is refused the history is already
+  gone.
+- **A week of downtime is not backfillable from the ledger.** Rebuild from the
+  counters (`service_count`, `lease_count`) and the read views, continue from
+  `oldestLedger`, and mark the range you cannot replay instead of treating it
+  as empty.
+- **Anything older than the window needs the explorer.** The history recorded
+  in [Deployments](deployments.md) is provable by transaction link, not by
+  `stellar events`, and not by a read once the entry's lifetime has run out.
+
+### What a provider must persist
+
+The contract is the source of truth for money, but it is not an archive. Keep
+these locally, keyed by id, and treat them as the recoverable record:
+
+- **Active leases** you are currently serving: lease id, service id, consumer,
+  allocated and used calls, expiry and locked deposit, plus the ledger you last
+  observed.
+- **Settled ids** so a restart does not re-settle or re-finalise a lease.
+- **Settlements awaiting finalisation**: lease id, the proposed payout and
+  refund, and `challengeable_until`, so the 24-hour window is never missed.
+- **The latest processed ledger** (checkpoint), so polling resumes instead of
+  replaying from zero.
+- **Service definitions** you registered: service id, rate per call and
+  endpoint hash, because `get_service` is only readable while its entry lives.
+
+Anything derived, such as counters or dashboards, can be rebuilt. Anything that
+moved funds cannot: if a settlement finalised and you lost the record, the
+money is still on chain but your books are wrong.
+
+### Checkpointing and resuming safely
+
+1. Persist `last_indexed_ledger` after every successful poll, atomically
+   (write to a temporary file, then rename), alongside the projection.
+2. On startup, resume from `last_indexed_ledger + 1` when the file exists and
+   the field is greater than zero.
+3. If the file is missing, start from an explicit `--start-ledger` and record
+   it. If it is corrupt, fail closed and name the file; do not silently reset.
+4. Before each poll, compare your cursor with `oldestLedger` from the previous
+   response. If the gap is closing, catch up before doing anything else.
+5. If the cursor has fallen behind the window, rebuild from the counters and
+   read views, continue from `oldestLedger`, and mark the missing range.
+6. Re-running a range is safe: key every row by `lease_id` or `service_id`
+   and make writes idempotent, because delivery is at least once.
+
+Example checkpoint file:
+
+```json
+{
+  "checkpoint_version": 1,
+  "leases": {},
+  "last_indexed_ledger": 5819120
+}
+```
+
+Resume command:
+
+```bash
+cargo run --manifest-path examples/indexer/Cargo.toml --   --rpc-url https://soroban-testnet.stellar.org   --contract-id <REGISTRY_CONTRACT_ID>   --ledger-file lease_ledger.json
+```
+
+Pass `--start-ledger <N>` to override the stored cursor, or `--reset` to
+re-index from scratch. See
+[Resuming where you left off](#resuming-where-you-left-off) for the event-side
+details.
+
 ## Settling
 
 Settlement is two transactions. The provider proposes a split at or after expiry,
@@ -789,8 +1028,9 @@ separately) so the script also runs `finalize_settlement` once
    allocated calls at settlement makes the lease immediately settleable
    without waiting for `duration_secs` to expire.
 5. **Build and sign `usage_attestation_message`.** Encodes the canonical
-   57-byte big-endian message:
-   `b"keylease/usage-attestation/v1" || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)`
+   89-byte big-endian message:
+   `b"keylease/usage-attestation/v2" || contract_id (32 bytes) || lease_id (u64)`
+   `|| service_id (u64) || verified_calls (u32) || valid_until (u64)`
    and signs the raw bytes with Ed25519 (no pre-hashing).
 6. **Submit `settle_lease_attested`.** Passes the `UsageAttestation` JSON
    payload (`lease_id`, `service_id`, `verified_calls`, `valid_until`,
@@ -806,15 +1046,16 @@ separately) so the script also runs `finalize_settlement` once
 The configured service attestor signs the exact domain-separated bytes described
 in the [contract reference](contract-reference.md#settle_lease_attested). This
 example uses Python's `cryptography` Ed25519 implementation. Run the signer in a
-trusted environment; never commit or print the attestor seed. Set `LEASE_ID`,
-`SERVICE_ID`, `VERIFIED_CALLS` and `VALID_UNTIL` from the lease and current ledger
-state, and enter the 32-byte seed at the hidden prompt:
+trusted environment; never commit or print the attestor seed. Set `CONTRACT_ID`
+(the registry's `C...` address), `LEASE_ID`, `SERVICE_ID`, `VERIFIED_CALLS` and
+`VALID_UNTIL` from the deployment, the lease and current ledger state, and enter the 32-byte seed at the hidden prompt:
 
 ```bash
 read -rsp 'Attestor seed (hex): ' ATTESTOR_SEED_HEX; echo
 export ATTESTOR_SEED_HEX
-export LEASE_ID SERVICE_ID VERIFIED_CALLS VALID_UNTIL
+export CONTRACT_ID LEASE_ID SERVICE_ID VERIFIED_CALLS VALID_UNTIL
 ATTESTATION_JSON=$(python3 - <<'PY'
+import base64
 import json
 import os
 import struct
@@ -825,14 +1066,17 @@ lease_id = int(os.environ['LEASE_ID'])
 service_id = int(os.environ['SERVICE_ID'])
 verified_calls = int(os.environ['VERIFIED_CALLS'])
 valid_until = int(os.environ['VALID_UNTIL'])
+# 32-byte contract id: strkey payload without version byte and checksum.
+contract_id = base64.b32decode(os.environ['CONTRACT_ID'])[1:33]
 message = (
-    b'keylease/usage-attestation/v1'
+    b'keylease/usage-attestation/v2'
+    + contract_id
     + struct.pack('>Q', lease_id)
     + struct.pack('>Q', service_id)
     + struct.pack('>I', verified_calls)
     + struct.pack('>Q', valid_until)
 )
-if len(message) != 57:
+if len(message) != 89:
     raise SystemExit(f'unexpected attestation message size: {len(message)}')
 seed = bytes.fromhex(os.environ['ATTESTOR_SEED_HEX'])
 if len(seed) != 32:
@@ -864,12 +1108,12 @@ ledger time. Do not reuse signatures across leases or change a signed field.
 ### Expected events
 
 A completed local run emits four contract events in order (each with
-`schema_version: 1` in its payload map):
+`schema_version: 2` in its payload map):
 
 | Order | Event | Topics | Key payload fields |
 | --- | --- | --- | --- |
 | 1 | `service_attestor_set` | `service_id` | `provider`, `attestor` (32-byte public key) |
-| 2 | `lease_created` | `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call` |
+| 2 | `lease_created` | `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call`, `reference_hash` |
 | 3 | `lease_settlement_proposed` | `lease_id` | `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
 | 4 | `lease_settled` | `lease_id` | `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund` |
 

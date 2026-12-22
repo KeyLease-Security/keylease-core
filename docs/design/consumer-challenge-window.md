@@ -1,8 +1,7 @@
 # Design note: consumer challenge window before settlement pays out
 
 - **Issue:** #132 — *Add a consumer challenge window before settlement pays out*
-- **Status:** Implemented on `fix/132-consumer-challenge-window`; a maintainer
-  must approve this note before the change is merged.
+- **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 - **Scope:** `contracts/registry/src/{lib,storage,types,events,errors}.rs` and the
   public documentation. No `Lease` layout change is required.
 

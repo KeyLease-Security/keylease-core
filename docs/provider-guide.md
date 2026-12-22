@@ -244,6 +244,36 @@ to manage.
   protocol fee, per settlement. The `lease_settled` event publishes the gross
   components separately: `payout` is what you receive and `protocol_fee` is what
   the protocol withholds.
+
+### Protocol fee rounding
+
+The fee is computed on the gross earned amount (`verified_calls × rate_per_call`)
+in basis points, then **rounded down** to a whole token unit:
+
+```text
+fee = floor(earned × fee_bps / 10_000)
+```
+
+- The cap is `1_000` bps (10%); any higher value is rejected with `FeeTooHigh`.
+- Rounding always favors you and the consumer: the fee can only shrink, never
+  grow past the configured share, and the consumer refund is never reduced by
+  the fee.
+- A small earned amount can round to a zero fee (e.g. 1 unit at 10% = 0.1,
+  floored to 0).
+- Revoked leases and upheld challenges pay no fee at all.
+
+**Worked examples** (rate `1_000_000` stroops/call, 10 calls leased = 10 units
+earned when fully used):
+
+| Earned (units) | fee_bps | Fee (`floor(earned × bps / 10_000)`) | You receive | Consumer refund |
+| --- | --- | --- | --- | --- |
+| 1 | 1_000 (10%) | 0 | 1 | 9 |
+| 6 | 250 (2.5%) | 0 | 6 | 4 |
+| 600 | 250 (2.5%) | 15 | 585 | 400 |
+| 600 | 1_000 (10%) | 60 | 540 | 400 |
+
+Use `preview_settlement` to check the exact split before you propose one.
+
 - **Lifetime totals:** `service_stats --service_id <id>` returns
   `settled_leases`, `settled_calls` and `total_payout` for one service without
   replaying history. It counts every path that pays the provider — a finalized

@@ -122,6 +122,8 @@ keylease-core/
 | `set_service_attestors(provider, service_id, config)` | `provider` | Configure, rotate, or clear an M-of-N threshold `AttestorSet`. Emits `service_attestors_set`. |
 | `create_lease(consumer, service_id, requested_calls, duration_secs) -> u64` | `consumer` | Lock `rate × calls` and mint a lease. Emits `lease_created`. |
 | `create_lease_for(delegate, consumer, service_id, requested_calls, duration_secs) -> u64` | `delegate` + `consumer` | Mint a lease for `consumer`, submitted and co-signed by `delegate`. Emits `lease_created`. |
+| `create_lease_with_reference(consumer, service_id, requested_calls, duration_secs, reference_hash) -> u64` | `consumer` | Like `create_lease`, storing a consumer-chosen 32-byte reference hash on the lease for reconciliation. |
+| `create_lease_for_with_reference(delegate, consumer, service_id, requested_calls, duration_secs, reference_hash) -> u64` | `delegate` + `consumer` | Like `create_lease_for`, with a reference hash. |
 | `set_usage_delegate(consumer, lease_id, delegate)` | `consumer` | Allow one presenter, or clear with `None`. Transfer clears access. |
 | `get_usage_delegate(lease_id)` | — | Read the current presenter without changing the owner or refund recipient. |
 | `revoke_expired_leases(consumer, lease_ids)` | `consumer` | Refund 1–12 distinct eligible leases atomically, with one event per lease. |
@@ -129,10 +131,14 @@ keylease-core/
 | `get_challenged_leases(after, limit)` | — | List open challenges by lease id. Continue with `next` until `done`. |
 | `transfer_lease(consumer, lease_id, new_consumer)` | `consumer` | Assign an unsettled lease, moving access and the refund path. Emits `lease_transferred`. |
 | `quote_lease(service_id, requested_calls, duration_secs) -> LeaseQuote` | — | Read-only deposit and expiry `create_lease` would produce, with the same validation. |
+| `preview_settlement(lease_id, verified_calls) -> SettlementPreview` | — | Read-only earned/fee/payout/refund split and challenge deadline `settle_lease` would propose. |
+| `preview_early_cancel(lease_id, verified_calls) -> EarlyCancelPreview` | — | Read-only payout/refund split `approve_early_cancel` would release. |
+| `get_protocol_constants() -> ProtocolConstants` | — | Read-only timing, bound and fee constants compiled into the running Wasm. Never extends a TTL. |
 | `settle_lease(provider, lease_id, verified_calls)` | `provider` | Propose the split: gross earned minus the locked protocol fee to the provider, the rest of the deposit back to the consumer. Opens the 24h challenge window. Emits `lease_settlement_proposed`. |
 | `settle_lease_attested(provider, lease_id, verified_calls, attestation)` | `provider` | Propose a settlement using a signed usage attestation from the service's attestor. Emits `lease_settlement_proposed`. |
 | `settle_lease_threshold_attested(provider, lease_id, verified_calls, attestation)` | `provider` | Propose a settlement for a threshold-attested service using at least `M` distinct valid Ed25519 signatures. |
 | `finalize_settlement(lease_id)` | anyone | Release the proposed split once the challenge window closes. Emits `lease_settled`. |
+| `finalize_settlements(lease_ids)` | anyone | Release up to 5 proposed splits atomically; every lease is validated before any transfer. |
 | `challenge_settlement(consumer, lease_id, evidence_hash)` / `cancel_challenge(consumer, lease_id)` | `consumer` | Dispute or withdraw a dispute of the reported call count. |
 | `resolve_challenge(admin, lease_id, upheld)` | `admin` | Uphold (full consumer refund) or reject the challenge. |
 | `request_early_cancel(consumer, lease_id)` / `withdraw_early_cancel(consumer, lease_id)` | `consumer` | Ask to end an active lease early, or withdraw the request. |
@@ -288,11 +294,12 @@ stellar contract invoke --id $REGISTRY --network testnet --source-account keylea
      --provider $PROVIDER --rate_per_call 1000000 --endpoint_hash <64_HEX_CHARS>
 ```
 
-Upgrade an existing deployment in place (build → upload → `upgrade` → check
-`version()` against the workspace version):
+Upgrade an existing deployment in place through the propose/execute flow
+(build → upload → `propose_upgrade` → wait 24h → `execute_upgrade` + `migrate`):
 
 ```bash
 ./scripts/upgrade.sh --contract-id C... --admin keylease-admin
+./scripts/upgrade.sh --contract-id C... --admin keylease-admin --execute
 ```
 
 `--send=yes` is required for state-changing calls. Deployed addresses are

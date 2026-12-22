@@ -105,18 +105,20 @@ mod test_ed25519;
 #[cfg(test)]
 mod test_wasm;
 
-use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, String};
+use soroban_sdk::{contract, contractimpl, token, xdr::ToXdr, Address, Bytes, BytesN, Env, String};
 
 pub use crate::errors::Error;
 pub use crate::events::{
     AdminTransferAccepted, AdminTransferCanceled, AdminTransferProposed, ContractUpgraded,
-    EmergencyPaused, EmergencyUnpaused, EscrowTokenSet, LeaseCancellationRejected,
+    EmergencyPaused, EmergencyUnpaused, EscrowCapSet, EscrowTokenSet, LeaseCancellationRejected,
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
-    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
-    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
-    ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
-    UsageDelegateChanged, EVENT_SCHEMA_VERSION,
+    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
+    LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeCanceled,
+    ProtocolFeeExecuted, ProtocolFeeProposed, ProtocolFeeSet, RegistryInitialized, SchemaMigrated,
+    ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet, ServiceOpenLeaseLimitSet,
+    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
+    UpgradeProposed, UsageDelegateChanged, EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
@@ -132,7 +134,7 @@ soroban_sdk::contractmeta!(key = "name", val = "KeyLeaseRegistry");
 soroban_sdk::contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
 // The event payload schema is versioned independently of the release: `version`
 // moves on every deploy, this only when an event gains or loses a field.
-soroban_sdk::contractmeta!(key = "eventSchemaVersion", val = "1");
+soroban_sdk::contractmeta!(key = "eventSchemaVersion", val = "2");
 // The storage schema this Wasm reads and writes (`storage::SCHEMA_VERSION`),
 // readable before the Wasm is installed, so a reviewer can tell from the
 // uploaded artifact whether an upgrade will need `migrate`.
@@ -159,6 +161,9 @@ pub const CANCEL_REQUEST_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
 /// on-ledger before any new rules can take effect, so a lease created under the
 /// current code can be settled before the contract changes underneath it.
 pub const UPGRADE_DELAY_SECS: u64 = 24 * 60 * 60;
+
+/// Mandatory wait between proposing and executing a protocol fee change.
+pub const FEE_CHANGE_DELAY_SECS: u64 = 24 * 60 * 60;
 
 /// Window after a settlement is proposed during which the consumer may dispute
 /// the provider's reported call count. The payout stays locked until it closes.
@@ -237,6 +242,21 @@ pub const MAX_PAGE_SIZE: u32 = 100;
 /// Cap the ledger footprint of one atomic consumer refund.
 pub const MAX_REVOKE_BATCH: u32 = 12;
 
+/// Cap the ledger footprint of one permissionless service TTL bump batch.
+pub const MAX_BUMP_BATCH: u32 = 20;
+
+/// Cap the ledger footprint of one atomic batch settlement finalization.
+/// Each lease can cost up to three token transfers (payout, protocol fee,
+/// refund) plus its settlement and service-stats writes, so the bound is
+/// tighter than the TTL-bump batch.
+pub const MAX_FINALIZE_BATCH: u32 = 5;
+
+/// Maximum number of seconds an attestation's `valid_until` may be ahead of
+/// ledger time. Attestations committing to a validity further into the future
+/// are rejected with [`Error::AttestationValidityTooLong`], so a leaked attestor
+/// key cannot sign a usage attestation that stays usable indefinitely.
+pub const MAX_ATTESTATION_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Maximum number of Ed25519 public keys permitted in a threshold
 /// [`AttestorSet`], bounding on-chain validation and signature verification.
 pub const MAX_ATTESTOR_SET_SIZE: u32 = 16;
@@ -247,12 +267,16 @@ pub const MAX_ATTESTOR_SET_SIZE: u32 = 16;
 /// other contract or purpose that happens to sign the same integers, and it is
 /// versioned so the message layout can change without old signatures becoming
 /// ambiguous.
-pub const ATTESTATION_DOMAIN: &[u8] = b"keylease/usage-attestation/v1";
+///
+/// `v2` added the 32-byte registry contract id right after the domain, so a
+/// signature produced for one deployment is rejected by every other deployment
+/// that shares the attestor key. `v1` signatures are no longer accepted.
+pub const ATTESTATION_DOMAIN: &[u8] = b"keylease/usage-attestation/v2";
 
 /// Byte length of [`usage_attestation_message`]: the domain separator followed
-/// by `lease_id` (u64), `service_id` (u64), `verified_calls` (u32) and
-/// `valid_until` (u64), each big-endian.
-pub const ATTESTATION_MESSAGE_LEN: usize = ATTESTATION_DOMAIN.len() + 8 + 8 + 4 + 8;
+/// by the registry contract id (32 bytes), `lease_id` (u64), `service_id`
+/// (u64), `verified_calls` (u32) and `valid_until` (u64), each big-endian.
+pub const ATTESTATION_MESSAGE_LEN: usize = ATTESTATION_DOMAIN.len() + 32 + 8 + 8 + 4 + 8;
 
 /// The exact bytes an attestor signs for a settlement.
 ///
@@ -262,12 +286,18 @@ pub const ATTESTATION_MESSAGE_LEN: usize = ATTESTATION_DOMAIN.len() + 8 + 8 + 4 
 /// signature, which is what makes a mismatched or stale payload detectable
 /// on-chain instead of being a matter of trusting the caller.
 ///
+/// `contract` is the registry the attestation is for; the contract verifies
+/// against `env.current_contract_address()`. Its 32-byte contract id (the
+/// payload of its `C...` strkey) is bound into the message so a signature for
+/// one deployment cannot be replayed against another.
+///
 /// The attestor signs these bytes directly using Ed25519. Soroban's
 /// `Crypto::ed25519_verify` verifies the supplied message as-is, so callers
 /// must not pre-hash it. Exposed so an attestor service and its callers build
 /// the message with the same code the contract verifies against.
 pub fn usage_attestation_message(
     env: &Env,
+    contract: &Address,
     lease_id: u64,
     service_id: u64,
     verified_calls: u32,
@@ -276,6 +306,8 @@ pub fn usage_attestation_message(
     let mut buf = [0u8; ATTESTATION_MESSAGE_LEN];
     let mut at = ATTESTATION_DOMAIN.len();
     buf[..at].copy_from_slice(ATTESTATION_DOMAIN);
+    buf[at..at + 32].copy_from_slice(&contract_id_bytes(env, contract));
+    at += 32;
     buf[at..at + 8].copy_from_slice(&lease_id.to_be_bytes());
     at += 8;
     buf[at..at + 8].copy_from_slice(&service_id.to_be_bytes());
@@ -287,6 +319,19 @@ pub fn usage_attestation_message(
     Bytes::from_slice(env, &buf)
 }
 
+/// The raw 32-byte id behind `address`: the contract hash of a `C...`
+/// address (the payload its strkey encodes).
+///
+/// Every Soroban address encodes as an XDR `ScVal::Address` whose last 32
+/// bytes are that id, so this avoids the SDK's hazmat address API.
+fn contract_id_bytes(env: &Env, address: &Address) -> [u8; 32] {
+    let xdr = address.clone().to_xdr(env);
+    let len = xdr.len();
+    let mut id = [0u8; 32];
+    xdr.slice(len - 32..len).copy_into_slice(&mut id);
+    id
+}
+
 /// How long a proposed admin transfer stays acceptable.
 ///
 /// Long enough for a multisig successor to collect signatures across time zones,
@@ -294,6 +339,15 @@ pub fn usage_attestation_message(
 /// hand-over to an address whose key may since have leaked. After the window the
 /// proposal can only be cancelled or replaced, never accepted.
 pub const ADMIN_TRANSFER_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// How long a proposed lease transfer stays acceptable.
+///
+/// Mirrors the admin hand-over window: long enough for a recipient to accept
+/// across time zones, short enough that a forgotten proposal to an address
+/// whose key may since have leaked cannot be accepted later. After the window
+/// the proposal can only be cancelled or replaced, never accepted. The lease
+/// remains owned and usable by the current consumer until acceptance.
+pub const LEASE_TRANSFER_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// The KeyLease registry contract: services, escrowed leases and settlement.
 #[contract]
@@ -338,9 +392,15 @@ impl KeyLeaseRegistry {
     /// [`KeyLeaseRegistry::settle_lease`] or
     /// [`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay
     /// releasable during an incident.
+    ///
+    /// Idempotent: calling `pause` on an already-paused registry returns
+    /// `Ok(())` without writing storage or emitting a second event.
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
+        if storage::is_paused(&env) {
+            return Ok(());
+        }
         storage::set_paused(&env, true);
         storage::extend_instance_ttl(&env);
         EmergencyPaused {
@@ -352,9 +412,15 @@ impl KeyLeaseRegistry {
     }
 
     /// Resume normal operations after an emergency pause. Admin only.
+    ///
+    /// Idempotent: calling `unpause` on an unpaused registry returns `Ok(())`
+    /// without writing storage or emitting a second event.
     pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
+        if !storage::is_paused(&env) {
+            return Ok(());
+        }
         storage::set_paused(&env, false);
         storage::extend_instance_ttl(&env);
         EmergencyUnpaused {
@@ -371,21 +437,51 @@ impl KeyLeaseRegistry {
     /// the registry at the native Stellar asset contract (SAC) or a custom SEP-41
     /// token without redeploying the registry logic.
     ///
+    /// The registry's own address is rejected with `InvalidToken` before any
+    /// storage write, so a lease transfer against the registry cannot call back
+    /// into its exported functions.
+    ///
+    /// A new token address is probed with the read-only SEP-41 call
+    /// `balance(registry)` before it is stored. An address that does not answer
+    /// that call is rejected with `InvalidTokenInterface`, writes nothing and
+    /// publishes no event. The probe moves no tokens. It is only an interface
+    /// smoke test: a contract that implements `balance` can still fail or behave
+    /// badly on `transfer`, and every deposit, payout and refund still checks
+    /// exact balance deltas at transfer time.
+    ///
     /// Repeating the call with the token that is already configured is a **no-op**:
-    /// nothing is written, the instance TTL is not extended and no
-    /// `escrow_token_set` event is published, so an idempotent retry can never be
-    /// mistaken for a token migration. The no-op is decided *after*
-    /// `require_auth()` and the stored-admin check, so it cannot be used to probe
-    /// or bypass either of them.
+    /// nothing is written, the instance TTL is not extended, the probe is
+    /// skipped and no `escrow_token_set` event is published, so an idempotent
+    /// retry can never be mistaken for a token migration. The no-op is decided
+    /// *after* `require_auth()` and the stored-admin check, so it cannot be used
+    /// to probe or bypass either of them.
     pub fn set_token(env: Env, admin: Address, token: Address) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
         storage::check_schema(&env)?;
 
+        // Reject self-reference before the no-op check, probe or any write.
+        if token == env.current_contract_address() {
+            return Err(Error::InvalidToken);
+        }
+
         // Guard the early return with the authorization above: an unauthorized
         // caller must still get `Unauthorized`, never a silent `Ok(())`.
         if storage::get_token(&env) == Some(token.clone()) {
             return Ok(());
+        }
+        if storage::escrow_token_locked(&env) {
+            return Err(Error::EscrowTokenLocked);
+        }
+
+        // Read-only SEP-41 probe: proves the address exports a working
+        // `balance(Address) -> i128`. It moves no tokens and writes nothing on
+        // failure, because it runs before `storage::set_token`.
+        if token::Client::new(&env, &token)
+            .try_balance(&env.current_contract_address())
+            .is_err()
+        {
+            return Err(Error::InvalidTokenInterface);
         }
 
         storage::set_token(&env, &token);
@@ -399,15 +495,10 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
-    /// Configure the protocol fee and its recipient. Admin only.
+    /// Propose a protocol fee change. Admin only.
     ///
-    /// `fee_bps` is in basis points (10,000 = 100%) and cannot exceed
-    /// [`MAX_PROTOCOL_FEE_BPS`]. A zero fee may have no recipient; a positive
-    /// fee requires one. The registry itself cannot be the recipient.
-    ///
-    /// The configuration is read when a settlement is proposed, so it applies
-    /// to leases created before the change but never retroactively to a
-    /// settlement already waiting out its challenge window.
+    /// Deprecated migration entry point: this call now queues the change for
+    /// [`FEE_CHANGE_DELAY_SECS`] and does not change the active fee immediately.
     pub fn set_protocol_fee(
         env: Env,
         admin: Address,
@@ -444,6 +535,128 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
+    /// Queue a protocol fee and recipient change behind a 24-hour delay.
+    pub fn propose_protocol_fee(
+        env: Env,
+        admin: Address,
+        fee_bps: u32,
+        fee_recipient: Option<Address>,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+
+        if fee_bps > MAX_PROTOCOL_FEE_BPS {
+            return Err(Error::FeeTooHigh);
+        }
+        if fee_bps > 0 && fee_recipient.is_none() {
+            return Err(Error::FeeRecipientNotSet);
+        }
+        if fee_recipient
+            .as_ref()
+            .is_some_and(|recipient| recipient == &env.current_contract_address())
+        {
+            return Err(Error::InvalidFeeRecipient);
+        }
+        let execute_after = env
+            .ledger()
+            .timestamp()
+            .checked_add(FEE_CHANGE_DELAY_SECS)
+            .ok_or(Error::Overflow)?;
+        storage::set_pending_protocol_fee(
+            &env,
+            &PendingProtocolFee {
+                fee_bps,
+                fee_recipient: fee_recipient.clone(),
+                execute_after,
+            },
+        );
+        storage::extend_instance_ttl(&env);
+        ProtocolFeeProposed {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            fee_bps,
+            fee_recipient,
+            execute_after,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending protocol fee change. Admin only.
+    pub fn cancel_protocol_fee(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+        let pending = storage::get_pending_protocol_fee(&env).ok_or(Error::NoPendingProtocolFee)?;
+        storage::remove_pending_protocol_fee(&env);
+        storage::extend_instance_ttl(&env);
+        ProtocolFeeCanceled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            fee_bps: pending.fee_bps,
+            fee_recipient: pending.fee_recipient,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Execute a protocol fee change after the mandatory delay. Admin only.
+    pub fn execute_protocol_fee(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+        let pending = storage::get_pending_protocol_fee(&env).ok_or(Error::NoPendingProtocolFee)?;
+        if env.ledger().timestamp() < pending.execute_after {
+            return Err(Error::ProtocolFeeDelayNotElapsed);
+        }
+        storage::set_protocol_fee_bps(&env, pending.fee_bps);
+        storage::set_fee_recipient(&env, pending.fee_recipient.clone());
+        storage::remove_pending_protocol_fee(&env);
+        storage::extend_instance_ttl(&env);
+        ProtocolFeeExecuted {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            fee_bps: pending.fee_bps,
+            fee_recipient: pending.fee_recipient,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Set or clear the cap on the total value held in escrow. Admin only.
+    ///
+    /// `Some(cap)` makes [`KeyLeaseRegistry::create_lease`] and every other
+    /// lease-creation path reject, with [`Error::EscrowCapExceeded`] and before
+    /// any token transfer, a lease whose deposit would push
+    /// [`KeyLeaseRegistry::total_locked`] above `cap`. `None` removes the cap.
+    ///
+    /// The cap must be positive and may not be set below the value already
+    /// locked ([`Error::InvalidEscrowCap`]): lowering it under live escrow
+    /// would leave the registry permanently over its own limit. To freeze new
+    /// leases entirely, use [`KeyLeaseRegistry::pause`] instead. Existing
+    /// leases are never affected by the cap.
+    pub fn set_escrow_cap(env: Env, admin: Address, cap: Option<i128>) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+
+        if let Some(cap) = cap {
+            if cap <= 0 || cap < storage::total_locked(&env) {
+                return Err(Error::InvalidEscrowCap);
+            }
+        }
+        storage::set_escrow_cap(&env, cap);
+        storage::extend_instance_ttl(&env);
+        EscrowCapSet {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            cap,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
     /// Queue a Wasm upgrade behind the mandatory [`UPGRADE_DELAY_SECS`] delay.
     ///
     /// Admin only. `new_wasm_hash` is the hash produced by
@@ -451,7 +664,9 @@ impl KeyLeaseRegistry {
     /// restarts the delay, so the exit window can never be shortened. The hash
     /// and the execution ledger timestamp are stored and reported by
     /// [`UpgradeProposed`]; clients can read them with
-    /// [`KeyLeaseRegistry::get_pending_upgrade`].
+    /// [`KeyLeaseRegistry::get_pending_upgrade`]. An all-zero hash is rejected
+    /// with [`Error::InvalidWasmHash`] before anything is stored or published,
+    /// so a placeholder cannot occupy the pending slot for 24 hours.
     ///
     /// The upgrade entry points are deliberately **not** gated on the schema
     /// check: if an upgrade installs the wrong Wasm (for example an older
@@ -466,6 +681,9 @@ impl KeyLeaseRegistry {
     ) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
+        if new_wasm_hash == BytesN::from_array(&env, &[0u8; 32]) {
+            return Err(Error::InvalidWasmHash);
+        }
 
         let execute_after = env
             .ledger()
@@ -803,6 +1021,9 @@ impl KeyLeaseRegistry {
         if service.provider != provider {
             return Err(Error::Unauthorized);
         }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
         service.is_active = is_active;
         storage::save_service(&env, &service);
         ServiceStatusChanged {
@@ -815,6 +1036,36 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
+    /// Permanently retire a service. Existing leases keep their settlement,
+    /// challenge, cancellation and revocation paths; no new lease or service
+    /// configuration change is accepted after this point. Repeating the call
+    /// is an idempotent success that republishes the retirement event.
+    pub fn retire_service(env: Env, provider: Address, service_id: u64) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let mut service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        service.is_active = false;
+        storage::retire_service(&env, service_id);
+        storage::save_service(&env, &service);
+        ServiceRetired {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Whether the service has been permanently retired. Pure view.
+    pub fn is_service_retired(env: Env, service_id: u64) -> Result<bool, Error> {
+        let _ = storage::get_service(&env, service_id)?;
+        Ok(storage::is_service_retired(&env, service_id))
+    }
+
     /// Update the rate_per_call and/or endpoint_hash for a service.
     /// Only the owning provider may call this.
     ///
@@ -825,6 +1076,8 @@ impl KeyLeaseRegistry {
     /// Non-positive `rate_per_call` values are rejected with `Error::InvalidRate`.
     /// Values above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,
     /// so an update cannot publish a price the listing path would have refused.
+    /// An all-zero `endpoint_hash` is rejected with `Error::InvalidEndpointHash`,
+    /// matching the registration path; the check runs before any write or event.
     pub fn update_service(
         env: Env,
         provider: Address,
@@ -834,16 +1087,25 @@ impl KeyLeaseRegistry {
     ) -> Result<(), Error> {
         provider.require_auth();
         storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
 
         let mut service = storage::get_service(&env, service_id)?;
         if service.provider != provider {
             return Err(Error::Unauthorized);
+        }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
         }
         if rate_per_call <= 0 {
             return Err(Error::InvalidRate);
         }
         if rate_per_call > MAX_RATE_PER_CALL {
             return Err(Error::RateTooHigh);
+        }
+        if endpoint_hash.to_array() == [0u8; 32] {
+            return Err(Error::InvalidEndpointHash);
         }
         service.rate_per_call = rate_per_call;
         service.endpoint_hash = endpoint_hash.clone();
@@ -862,7 +1124,9 @@ impl KeyLeaseRegistry {
     /// Opt a service into, out of, or onto a different settlement attestor.
     /// Only the owning provider may call this.
     ///
-    /// `attestor` is an ed25519 public key. Once set, this service's leases can
+    /// `attestor` is an ed25519 public key. An all-zero key is rejected with
+    /// [`Error::InvalidAttestorKey`] because it cannot verify any Ed25519
+    /// signature. Once set, this service's leases can
     /// only be settled through [`KeyLeaseRegistry::settle_lease_attested`] with a payload
     /// signed by that key; [`KeyLeaseRegistry::settle_lease`] fails with
     /// `AttestationRequired`. Passing `None` removes the requirement and restores
@@ -889,10 +1153,22 @@ impl KeyLeaseRegistry {
     ) -> Result<(), Error> {
         provider.require_auth();
         storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
 
         let service = storage::get_service(&env, service_id)?;
         if service.provider != provider {
             return Err(Error::Unauthorized);
+        }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
+
+        if let Some(ref key) = attestor {
+            if key.to_array() == [0u8; 32] {
+                return Err(Error::InvalidAttestorKey);
+            }
         }
 
         storage::set_service_attestor(&env, service_id, attestor.as_ref());
@@ -932,6 +1208,9 @@ impl KeyLeaseRegistry {
         if service.provider != provider {
             return Err(Error::Unauthorized);
         }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
 
         if let Some(ref cfg) = config {
             validate_attestor_set(cfg)?;
@@ -951,6 +1230,98 @@ impl KeyLeaseRegistry {
     // -----------------------------------------------------------------------
     // Leases
     // -----------------------------------------------------------------------
+
+    /// Configure or clear per-service maximum calls and duration for new leases.
+    pub fn set_service_limits(
+        env: Env,
+        provider: Address,
+        service_id: u64,
+        max_calls: u32,
+        max_duration_secs: u64,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
+        if max_duration_secs > MAX_LEASE_DURATION_SECS {
+            return Err(Error::DurationTooLong);
+        }
+
+        let limits = ServiceLimits {
+            max_calls,
+            max_duration_secs,
+        };
+        storage::set_service_limits(&env, service_id, &limits);
+
+        ServiceLimitsSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+            max_calls,
+            max_duration_secs,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Read a service's configured lease limits (zeros mean unset / protocol default).
+    pub fn get_service_limits(env: Env, service_id: u64) -> Result<ServiceLimits, Error> {
+        let _ = storage::get_service(&env, service_id)?;
+        Ok(storage::get_service_limits(&env, service_id))
+    }
+
+    /// Set or clear the per-consumer cap on simultaneously unsettled leases for
+    /// a service. Only the owning provider may call this. `None` clears the cap
+    /// and restores the default of no limit; `Some(limit)` must be positive.
+    ///
+    /// The cap counts leases that are not yet settled or revoked. Settling,
+    /// revoking, cancelling or resolving a lease frees a slot. Enforcement
+    /// happens in [`KeyLeaseRegistry::create_lease`] and
+    /// [`KeyLeaseRegistry::create_lease_for`], returning
+    /// [`Error::OpenLeaseLimitExceeded`] once the consumer holds the limit.
+    pub fn set_service_open_lease_limit(
+        env: Env,
+        provider: Address,
+        service_id: u64,
+        max_open_leases: Option<u32>,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
+        if matches!(max_open_leases, Some(0)) {
+            return Err(Error::InvalidOpenLeaseLimit);
+        }
+
+        storage::set_service_open_lease_limit(&env, service_id, max_open_leases);
+        ServiceOpenLeaseLimitSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+            max_open_leases,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read a service's per-consumer open-lease cap (`None` means no cap).
+    pub fn get_service_open_lease_limit(env: Env, service_id: u64) -> Result<Option<u32>, Error> {
+        let _ = storage::get_service(&env, service_id)?;
+        Ok(storage::get_service_open_lease_limit(&env, service_id))
+    }
 
     /// Lock a deposit and mint a time-bound lease.
     ///
@@ -979,7 +1350,43 @@ impl KeyLeaseRegistry {
         consumer.require_auth();
         storage::check_schema(&env)?;
 
-        mint_lease(&env, &consumer, service_id, requested_calls, duration_secs)
+        mint_lease(
+            &env,
+            &consumer,
+            service_id,
+            requested_calls,
+            duration_secs,
+            BytesN::from_array(&env, &[0u8; 32]),
+        )
+    }
+
+    /// Lock a deposit and mint a lease carrying a consumer-chosen reference
+    /// hash for reconciliation (for example a digest of an invoice or order
+    /// id), so the lease can be bound to an off-chain record without a
+    /// separate mapping. Identical to [`KeyLeaseRegistry::create_lease`]
+    /// except `reference_hash` is stored on the lease, returned by
+    /// `get_lease`, and emitted in `lease_created`. An all-zero hash means
+    /// no reference, exactly as a plain `create_lease` lease reports.
+    /// Requires `consumer` auth. Returns the new `lease_id`.
+    pub fn create_lease_with_reference(
+        env: Env,
+        consumer: Address,
+        service_id: u64,
+        requested_calls: u32,
+        duration_secs: u64,
+        reference_hash: BytesN<32>,
+    ) -> Result<u64, Error> {
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+
+        mint_lease(
+            &env,
+            &consumer,
+            service_id,
+            requested_calls,
+            duration_secs,
+            reference_hash,
+        )
     }
 
     /// Mint a lease for `consumer`, submitted and co-signed by `delegate`.
@@ -1020,7 +1427,55 @@ impl KeyLeaseRegistry {
         consumer.require_auth();
         storage::check_schema(&env)?;
 
-        let lease_id = mint_lease(&env, &consumer, service_id, requested_calls, duration_secs)?;
+        let lease_id = mint_lease(
+            &env,
+            &consumer,
+            service_id,
+            requested_calls,
+            duration_secs,
+            BytesN::from_array(&env, &[0u8; 32]),
+        )?;
+
+        LeaseDelegated {
+            lease_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            delegate,
+            consumer,
+        }
+        .publish(&env);
+
+        Ok(lease_id)
+    }
+
+    /// Mint a lease for `consumer` carrying a reference hash, submitted and
+    /// co-signed by `delegate`. Identical to
+    /// [`KeyLeaseRegistry::create_lease_for`] plus the `reference_hash`
+    /// semantics of [`KeyLeaseRegistry::create_lease_with_reference`]: the
+    /// consumer's balance is debited, the consumer owns the refund path, and
+    /// the hash is stored on the lease and emitted in `lease_created`.
+    /// Both `delegate` and `consumer` must authorize. Returns the new
+    /// `lease_id`.
+    pub fn create_lease_for_with_reference(
+        env: Env,
+        delegate: Address,
+        consumer: Address,
+        service_id: u64,
+        requested_calls: u32,
+        duration_secs: u64,
+        reference_hash: BytesN<32>,
+    ) -> Result<u64, Error> {
+        delegate.require_auth();
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease_id = mint_lease(
+            &env,
+            &consumer,
+            service_id,
+            requested_calls,
+            duration_secs,
+            reference_hash,
+        )?;
 
         LeaseDelegated {
             lease_id,
@@ -1045,6 +1500,10 @@ impl KeyLeaseRegistry {
     /// request with [`KeyLeaseRegistry::withdraw_early_cancel`].
     pub fn request_early_cancel(env: Env, consumer: Address, lease_id: u64) -> Result<(), Error> {
         consumer.require_auth();
+        storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
         storage::check_schema(&env)?;
 
         let lease = storage::get_lease(&env, lease_id)?;
@@ -1155,6 +1614,13 @@ impl KeyLeaseRegistry {
     /// stored rate. Both amounts are integers in the token's smallest unit, so
     /// there is no rounding. The lease is settled in the same transaction, so it
     /// cannot be settled or revoked again.
+    ///
+    /// A service with a single attestor or an attestor set must use
+    /// [`KeyLeaseRegistry::approve_early_cancel_attested`] or
+    /// [`KeyLeaseRegistry::approve_early_cancel_threshold`]; this
+    /// plain path is rejected with [`Error::AttestationRequired`] so the
+    /// provider cannot bypass attestation by routing a payout through an
+    /// early cancellation.
     pub fn approve_early_cancel(
         env: Env,
         provider: Address,
@@ -1164,7 +1630,66 @@ impl KeyLeaseRegistry {
         provider.require_auth();
         storage::check_schema(&env)?;
 
-        let mut lease = storage::get_lease(&env, lease_id)?;
+        let lease = storage::get_lease(&env, lease_id)?;
+        if storage::get_service_attestor(&env, lease.service_id).is_some()
+            || storage::get_service_attestors(&env, lease.service_id).is_some()
+        {
+            return Err(Error::AttestationRequired);
+        }
+        Self::_approve_early_cancel_body(env, provider, lease, verified_calls)
+    }
+
+    /// Approve an early cancellation with a signed usage attestation. Requires
+    /// provider auth.
+    ///
+    /// The attestation is checked exactly as in
+    /// [`KeyLeaseRegistry::settle_lease_attested`] before any state change or
+    /// token transfer; every rule of
+    /// [`KeyLeaseRegistry::approve_early_cancel`] then applies.
+    pub fn approve_early_cancel_attested(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+        attestation: UsageAttestation,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        verify_attestation(&env, &lease, verified_calls, &attestation)?;
+        Self::_approve_early_cancel_body(env, provider, lease, verified_calls)
+    }
+
+    /// Approve an early cancellation with an M-of-N threshold usage
+    /// attestation. Requires provider auth.
+    ///
+    /// The attestation is checked exactly as in
+    /// [`KeyLeaseRegistry::settle_lease_threshold_attested`] before any state
+    /// change or token transfer.
+    pub fn approve_early_cancel_threshold(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+        attestation: ThresholdUsageAttestation,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        verify_threshold_attestation(&env, &lease, verified_calls, &attestation)?;
+        Self::_approve_early_cancel_body(env, provider, lease, verified_calls)
+    }
+
+    /// Shared early-cancel approval after any attestation check.
+    fn _approve_early_cancel_body(
+        env: Env,
+        provider: Address,
+        mut lease: Lease,
+        verified_calls: u32,
+    ) -> Result<(), Error> {
+        let lease_id = lease.lease_id;
         require_lease_provider(&env, &lease, &provider)?;
         if lease.settled {
             return Err(Error::LeaseAlreadySettled);
@@ -1178,37 +1703,17 @@ impl KeyLeaseRegistry {
         if storage::get_cancel_request(&env, lease_id).is_none() {
             return Err(Error::CancellationNotRequested);
         }
-        if verified_calls > lease.allocated_calls {
-            return Err(Error::InvalidCalls);
-        }
-
-        let service = storage::get_service(&env, lease.service_id)?;
-        let rate = service.rate_per_call;
-
-        // Refund is the unused-call value. `verified_calls <= allocated_calls`,
-        // so the subtraction cannot underflow, and the multiplication is
-        // checked like every other money path. Rate is a per-call integer, so
-        // no division or rounding is involved.
-        let unused_calls = lease
-            .allocated_calls
-            .checked_sub(verified_calls)
-            .ok_or(Error::Overflow)?;
-        let payout = rate
-            .checked_mul(verified_calls as i128)
-            .ok_or(Error::Overflow)?;
-        let refund = rate
-            .checked_mul(unused_calls as i128)
-            .ok_or(Error::Overflow)?;
-        if payout.checked_add(refund) != Some(lease.locked_deposit) {
-            return Err(Error::Overflow);
-        }
+        let preview = early_cancel_split(&env, &lease, verified_calls)?;
+        let (payout, refund) = (preview.payout, preview.refund);
 
         // checks-effects-interactions: settle the lease and clear the request
         // before any token transfer.
         lease.used_calls = verified_calls;
         lease.settled = true;
         storage::save_lease(&env, &lease);
+        storage::decrement_open_leases(&env, lease.service_id, &lease.consumer);
         storage::remove_cancel_request(&env, lease.lease_id);
+        storage::remove_pending_lease_transfer(&env, lease.lease_id);
         // An approved cancellation pays the provider for served calls, so it is
         // a settlement of that service and belongs in the cumulative totals —
         // otherwise `service_stats` would under-report revenue that left
@@ -1273,13 +1778,195 @@ impl KeyLeaseRegistry {
         Ok(storage::usage_delegate(&env, lease_id))
     }
 
-    /// Transfer a lease to a new consumer, moving the access right and the
-    /// refund path together. Requires the current consumer's auth.
+    /// Propose a two-step lease transfer and return the ledger timestamp at
+    /// which the proposal expires. Requires the current consumer's auth.
     ///
-    /// The transfer is a direct assignment: the new consumer does not have to
-    /// accept it. Because the provider and every settlement path read
-    /// `lease.consumer`, a later settlement refunds `new_consumer` and the old
-    /// consumer loses both the access right and any claim on the deposit.
+    /// This is the safe first half of moving a lease; nothing changes until
+    /// `new_consumer` calls [`KeyLeaseRegistry::accept_lease_transfer`] before
+    /// `expires_at` (`now + LEASE_TRANSFER_WINDOW_SECS`). A mistyped address
+    /// therefore never receives the access right or the refund path. The lease
+    /// stays owned and usable by the current consumer until acceptance.
+    ///
+    /// A new proposal replaces any previous one for the lease and restarts the
+    /// window. Settlement, early-cancellation approval, a direct
+    /// [`KeyLeaseRegistry::transfer_lease`], or a cancellation clears the
+    /// pending proposal. Revocation marks the lease settled and leaves the
+    /// proposal inert: `accept_lease_transfer` rejects it with
+    /// `LeaseNotTransferable`, and the current consumer can still cancel it.
+    ///
+    /// - **Auth:** `consumer`, which must be the lease's current consumer.
+    /// - **Preconditions:** the lease exists, is unsettled, and `new_consumer`
+    ///   differs from the current consumer.
+    /// - **Events:** `lease_transfer_proposed`.
+    /// - **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseNotTransferable`,
+    ///   `InvalidConsumer`, `Overflow`, `SchemaMigrationRequired`,
+    ///   `SchemaVersionUnsupported`.
+    pub fn propose_lease_transfer(
+        env: Env,
+        consumer: Address,
+        lease_id: u64,
+        new_consumer: Address,
+    ) -> Result<u64, Error> {
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        if lease.consumer != consumer {
+            return Err(Error::Unauthorized);
+        }
+        if lease.settled {
+            return Err(Error::LeaseNotTransferable);
+        }
+        if lease.consumer == new_consumer {
+            return Err(Error::InvalidConsumer);
+        }
+
+        let now = env.ledger().timestamp();
+        let expires_at = now
+            .checked_add(LEASE_TRANSFER_WINDOW_SECS)
+            .ok_or(Error::Overflow)?;
+        storage::set_pending_lease_transfer(
+            &env,
+            &PendingLeaseTransfer {
+                lease_id,
+                from: consumer.clone(),
+                new_consumer: new_consumer.clone(),
+                proposed_at: now,
+                expires_at,
+            },
+        );
+        LeaseTransferProposed {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: consumer,
+            to: new_consumer,
+            expires_at,
+        }
+        .publish(&env);
+        Ok(expires_at)
+    }
+
+    /// Withdraw the pending lease transfer for `lease_id`. Requires the current
+    /// consumer's auth.
+    ///
+    /// Works whether or not the proposal has expired, so a stale proposal can
+    /// always be cleared explicitly. The lease itself is unchanged.
+    ///
+    /// - **Auth:** `consumer`, which must be the lease's current consumer.
+    /// - **Preconditions:** a transfer proposal is pending for the lease.
+    /// - **Events:** `lease_transfer_canceled`.
+    /// - **Errors:** `LeaseNotFound`, `Unauthorized`, `NoPendingLeaseTransfer`,
+    ///   `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+    pub fn cancel_lease_transfer(env: Env, consumer: Address, lease_id: u64) -> Result<(), Error> {
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        if lease.consumer != consumer {
+            return Err(Error::Unauthorized);
+        }
+        let pending = storage::get_pending_lease_transfer(&env, lease_id)
+            .ok_or(Error::NoPendingLeaseTransfer)?;
+        storage::remove_pending_lease_transfer(&env, lease_id);
+        LeaseTransferCanceled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: consumer,
+            to: pending.new_consumer,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Accept a pending lease transfer and become the lease's consumer.
+    ///
+    /// The second half of the hand-over started by
+    /// [`KeyLeaseRegistry::propose_lease_transfer`]. Only the proposed recipient
+    /// can accept, and only before `expires_at`; the outgoing consumer's
+    /// signature alone can never move the lease, and the recipient's alone can
+    /// never claim it without a live proposal.
+    ///
+    /// - **Auth:** `new_consumer`, which must be the proposed recipient.
+    /// - **Preconditions:** a proposal is pending, it names `new_consumer` and
+    ///   the current consumer as proposer, the lease is unsettled, and
+    ///   `now < expires_at`.
+    /// - **Effects:** stores `new_consumer` as the lease owner, clears the
+    ///   proposal, any pending early-cancellation request, and any usage
+    ///   delegate, then extends the lease TTL by saving it.
+    /// - **Events:** `lease_transfer_accepted` (and `usage_delegate_changed` if
+    ///   a delegate was cleared).
+    /// - **Errors:** `LeaseNotFound`, `NoPendingLeaseTransfer`, `Unauthorized`,
+    ///   `LeaseNotTransferable`, `LeaseTransferExpired`, `SchemaMigrationRequired`,
+    ///   `SchemaVersionUnsupported`.
+    pub fn accept_lease_transfer(
+        env: Env,
+        new_consumer: Address,
+        lease_id: u64,
+    ) -> Result<(), Error> {
+        new_consumer.require_auth();
+        storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
+
+        let mut lease = storage::get_lease(&env, lease_id)?;
+        let pending = storage::get_pending_lease_transfer(&env, lease_id)
+            .ok_or(Error::NoPendingLeaseTransfer)?;
+
+        // Only the named recipient may accept, and only a proposal made by the
+        // consumer still on the lease counts.
+        if pending.new_consumer != new_consumer || pending.from != lease.consumer {
+            return Err(Error::Unauthorized);
+        }
+        if lease.settled {
+            return Err(Error::LeaseNotTransferable);
+        }
+        if env.ledger().timestamp() >= pending.expires_at {
+            return Err(Error::LeaseTransferExpired);
+        }
+        if lease.consumer == new_consumer {
+            return Err(Error::InvalidConsumer);
+        }
+
+        if storage::usage_delegate(&env, lease_id).is_some() {
+            change_delegate(&env, &lease, None);
+        }
+        let previous = lease.consumer.clone();
+        lease.consumer = new_consumer.clone();
+        storage::save_lease(&env, &lease);
+        storage::move_open_lease(&env, lease.service_id, &previous, &new_consumer);
+        storage::remove_cancel_request(&env, lease.lease_id);
+        storage::remove_pending_lease_transfer(&env, lease_id);
+
+        LeaseTransferAccepted {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: previous,
+            to: new_consumer,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Transfer a lease directly to a new consumer in one step, moving the
+    /// access right and the refund path together. Requires the current
+    /// consumer's auth.
+    ///
+    /// This is the immediate alternative to the two-step
+    /// [`KeyLeaseRegistry::propose_lease_transfer`] /
+    /// [`KeyLeaseRegistry::accept_lease_transfer`] flow: the new consumer does
+    /// not have to accept it, so a mistyped address permanently receives the
+    /// lease. Prefer the propose-and-accept flow; use this entry point only when
+    /// the recipient is already verified and an immediate move is required.
+    /// A direct transfer clears any pending transfer proposal for the lease.
+    ///
+    /// Because the provider and every settlement path read `lease.consumer`, a
+    /// later settlement refunds `new_consumer` and the old consumer loses both
+    /// the access right and any claim on the deposit.
     ///
     /// Only an unsettled, unrevoked lease can change hands. A settled lease has
     /// no rights left to transfer, and a settled lease is exactly what a
@@ -1292,6 +1979,10 @@ impl KeyLeaseRegistry {
         new_consumer: Address,
     ) -> Result<(), Error> {
         consumer.require_auth();
+        storage::check_schema(&env)?;
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
 
         let mut lease = storage::get_lease(&env, lease_id)?;
         if lease.consumer != consumer {
@@ -1310,7 +2001,9 @@ impl KeyLeaseRegistry {
         let previous = lease.consumer.clone();
         lease.consumer = new_consumer.clone();
         storage::save_lease(&env, &lease);
+        storage::move_open_lease(&env, lease.service_id, &previous, &new_consumer);
         storage::remove_cancel_request(&env, lease.lease_id);
+        storage::remove_pending_lease_transfer(&env, lease_id);
 
         LeaseTransferred {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -1572,18 +2265,8 @@ impl KeyLeaseRegistry {
         mut lease: Lease,
         verified_calls: u32,
     ) -> Result<(), Error> {
-        if lease.settled {
-            return Err(Error::LeaseAlreadySettled);
-        }
-        if verified_calls > lease.allocated_calls {
-            return Err(Error::InvalidCalls);
-        }
-
+        let preview = settlement_split(&env, &lease, verified_calls, Some(&provider))?;
         let service = storage::get_service(&env, lease.service_id)?;
-        if service.provider != provider {
-            return Err(Error::Unauthorized);
-        }
-
         let now = env.ledger().timestamp();
         let fully_consumed = verified_calls == lease.allocated_calls;
         if now < lease.expires_at && !fully_consumed {
@@ -1627,27 +2310,30 @@ impl KeyLeaseRegistry {
         let fee_bps = storage::protocol_fee_bps(&env);
         let protocol_fee = calculate_protocol_fee(earned, fee_bps)?;
         let payout = earned.checked_sub(protocol_fee).ok_or(Error::Overflow)?;
+        let (payout, refund, challengeable_until) =
+            (preview.payout, preview.refund, preview.challengeable_until);
         // The recipient is resolved now, not at finalize, so the split a
         // consumer is shown during the challenge window cannot change under it.
-        let settlement_fee = if protocol_fee > 0 {
+        // `settlement_split` already rejected a nonzero fee with no recipient.
+        let settlement_fee = if preview.protocol_fee > 0 {
             Some(SettlementFee {
-                fee: protocol_fee,
+                fee: preview.protocol_fee,
                 recipient: storage::fee_recipient(&env).ok_or(Error::FeeRecipientNotSet)?,
             })
         } else {
             None
         };
-        let challengeable_until = now
-            .checked_add(CHALLENGE_WINDOW_SECS)
-            .ok_or(Error::Overflow)?;
 
         // The lease is committed to this settlement: it can no longer be settled
         // again or revoked, even though the funds stay in escrow.
         lease.used_calls = verified_calls;
         lease.settled = true;
         storage::save_lease(&env, &lease);
-        // A pending early-cancellation request is moot once the lease settles.
+        storage::decrement_open_leases(&env, lease.service_id, &lease.consumer);
+        // A pending early-cancellation request and pending transfer are moot
+        // once the lease settles.
         storage::remove_cancel_request(&env, lease.lease_id);
+        storage::remove_pending_lease_transfer(&env, lease.lease_id);
 
         storage::save_settlement(
             &env,
@@ -1690,20 +2376,45 @@ impl KeyLeaseRegistry {
     /// `now >= challengeable_until` and no challenge is active. Funds move to
     /// the provider and consumer exactly as proposed by the provider.
     pub fn finalize_settlement(env: Env, lease_id: u64) -> Result<(), Error> {
-        let mut settlement = storage::get_settlement(&env, lease_id)?;
-        match settlement.state {
-            SettlementState::Finalized => return Err(Error::SettlementFinalized),
-            SettlementState::Challenged => return Err(Error::SettlementChallenged),
-            SettlementState::Pending => {}
-        }
-
-        if env.ledger().timestamp() < settlement.challengeable_until {
-            return Err(Error::ChallengeWindowStillOpen);
-        }
-
-        let (payout, refund) = (settlement.payout, settlement.refund);
-        let fee = storage::get_settlement_fee(&env, lease_id);
+        let (mut settlement, payout, refund, fee) = finalizable_settlement(&env, lease_id)?;
         pay_settlement(&env, &mut settlement, payout, refund, fee.as_ref())
+    }
+
+    /// Release 1 to [`MAX_FINALIZE_BATCH`] proposed settlements atomically.
+    ///
+    /// Permissionless, like [`KeyLeaseRegistry::finalize_settlement`]: a
+    /// keeper releasing settled escrow submits one transaction for the batch
+    /// instead of one per settlement. Every lease is validated first —
+    /// settlement exists, still pending, unchallenged, and its challenge
+    /// window closed — before any token transfer, so the batch is
+    /// all-or-nothing: one invalid id rejects the whole call and no funds
+    /// move. Duplicate ids are rejected with [`Error::DuplicateLeaseId`];
+    /// an empty or oversized batch with [`Error::InvalidBatchSize`]. Each
+    /// finalized lease emits its own `lease_settled` event, in batch order.
+    pub fn finalize_settlements(env: Env, lease_ids: soroban_sdk::Vec<u64>) -> Result<(), Error> {
+        if lease_ids.is_empty() || lease_ids.len() > MAX_FINALIZE_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+
+        // Validate the entire batch before the first ledger write or token
+        // call, so a keeper never pays out a prefix of a bad batch.
+        let mut ready = soroban_sdk::Vec::new(&env);
+        let mut fees = soroban_sdk::Vec::new(&env);
+        for (index, lease_id) in lease_ids.iter().enumerate() {
+            if lease_ids.first_index_of(lease_id) != Some(index as u32) {
+                return Err(Error::DuplicateLeaseId);
+            }
+            let (settlement, _, _, fee) = finalizable_settlement(&env, lease_id)?;
+            ready.push_back(settlement);
+            fees.push_back(fee);
+        }
+
+        for (index, mut settlement) in ready.iter().enumerate() {
+            let fee = fees.get(index as u32).unwrap_or(None);
+            let (payout, refund) = (settlement.payout, settlement.refund);
+            pay_settlement(&env, &mut settlement, payout, refund, fee.as_ref())?;
+        }
+        Ok(())
     }
 
     /// Dispute a proposed settlement with an evidence hash. Requires consumer
@@ -1896,6 +2607,25 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
+    /// Extend the storage entries of 1 to 20 distinct registered services atomically.
+    pub fn bump_services(env: Env, service_ids: soroban_sdk::Vec<u64>) -> Result<(), Error> {
+        if service_ids.is_empty() || service_ids.len() > MAX_BUMP_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+        // Validate the entire batch before extending any TTL so a duplicate or
+        // unknown id fails without bumping earlier services.
+        for (index, service_id) in service_ids.iter().enumerate() {
+            if service_ids.first_index_of(service_id) != Some(index as u32) {
+                return Err(Error::DuplicateServiceId);
+            }
+            let _ = storage::get_service(&env, service_id)?;
+        }
+        for service_id in service_ids.iter() {
+            storage::extend_service_ttl(&env, service_id);
+        }
+        Ok(())
+    }
+
     /// Extend the storage entry of a live lease using the existing lease TTL
     /// policy. Permissionless.
     ///
@@ -1945,6 +2675,15 @@ impl KeyLeaseRegistry {
         storage::get_pending_admin(&env)
     }
 
+    /// The pending lease transfer for `lease_id`, if any. Pure read.
+    ///
+    /// An expired proposal is still returned (compare `expires_at` with the
+    /// ledger time) until the consumer cancels or replaces it; it can no longer
+    /// be accepted. Settlement, revocation or a direct transfer clears it.
+    pub fn get_pending_lease_transfer(env: Env, lease_id: u64) -> Option<PendingLeaseTransfer> {
+        storage::get_pending_lease_transfer(&env, lease_id)
+    }
+
     /// Return the configured escrow token, or `TokenNotSet`.
     pub fn get_token(env: Env) -> Result<Address, Error> {
         storage::get_token(&env).ok_or(Error::TokenNotSet)
@@ -1966,6 +2705,11 @@ impl KeyLeaseRegistry {
     /// it with `ledger.timestamp()` to know when execution becomes possible.
     pub fn get_pending_upgrade(env: Env) -> Option<PendingUpgrade> {
         storage::get_pending_upgrade(&env)
+    }
+
+    /// Pending protocol fee change waiting out its delay, if one has been proposed.
+    pub fn get_pending_protocol_fee(env: Env) -> Option<PendingProtocolFee> {
+        storage::get_pending_protocol_fee(&env)
     }
 
     /// Version string embedded in the Wasm by `contractmeta!`.
@@ -2014,6 +2758,21 @@ impl KeyLeaseRegistry {
             return Err(Error::InvalidLimit);
         }
         storage::get_provider_services(&env, &provider, after, limit)
+    }
+
+    /// List lease ids currently owned by `consumer`, in ascending creation order.
+    /// Transfers are reflected immediately; the view consumes stale former-owner
+    /// entries and never extends the index or lease TTLs.
+    pub fn leases_for_consumer(
+        env: Env,
+        consumer: Address,
+        after: u32,
+        limit: u32,
+    ) -> Result<ConsumerLeasePage, Error> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        storage::get_consumer_leases(&env, &consumer, after, limit)
     }
 
     /// Fetch a lease. Pure read: never extends a TTL.
@@ -2076,6 +2835,7 @@ impl KeyLeaseRegistry {
         if !service.is_active {
             return Err(Error::ServiceInactive);
         }
+        check_service_limits(&env, service_id, requested_calls, duration_secs)?;
 
         let locked_deposit = service
             .rate_per_call
@@ -2107,6 +2867,54 @@ impl KeyLeaseRegistry {
             locked_deposit,
             expires_at,
         })
+    }
+
+    /// Predict the split [`KeyLeaseRegistry::settle_lease`] would propose,
+    /// without auth and without proposing anything. Pure read: extends no TTL.
+    ///
+    /// Runs the same validation and arithmetic as the settlement write path,
+    /// in the same order — settled lease, call count, settleability, fee
+    /// rounding and the fee-recipient check — so every error is the error a
+    /// settlement attempt would return for the same arguments. The two checks
+    /// a preview cannot make are the caller's: it does not require provider
+    /// auth or check who is asking, and it does not enforce a service's
+    /// attestation requirement, because the split an attested settlement
+    /// would propose is the same split. Actually settling an attested service
+    /// still needs `settle_lease_attested`.
+    ///
+    /// `challengeable_until` is derived from the current ledger time, so a
+    /// preview goes stale as soon as the ledger advances.
+    pub fn preview_settlement(
+        env: Env,
+        lease_id: u64,
+        verified_calls: u32,
+    ) -> Result<SettlementPreview, Error> {
+        let lease = storage::get_lease(&env, lease_id)?;
+        settlement_split(&env, &lease, verified_calls, None)
+    }
+
+    /// Predict the split [`KeyLeaseRegistry::approve_early_cancel`] would
+    /// release, without auth and without cancelling anything. Pure read:
+    /// extends no TTL.
+    ///
+    /// A consumer considering early cancellation can read the exact payout
+    /// and refund for a served-call count before requesting it, instead of
+    /// reimplementing the arithmetic off chain. The same validation as the
+    /// write path applies — a settled lease and an over-allotment call count
+    /// are rejected with the same errors — except the checks a preview
+    /// cannot make: it does not require provider auth, and it does not
+    /// require a pending cancellation request, because seeing the split is
+    /// what the request decision is based on.
+    pub fn preview_early_cancel(
+        env: Env,
+        lease_id: u64,
+        verified_calls: u32,
+    ) -> Result<EarlyCancelPreview, Error> {
+        let lease = storage::get_lease(&env, lease_id)?;
+        if lease.settled {
+            return Err(Error::LeaseAlreadySettled);
+        }
+        early_cancel_split(&env, &lease, verified_calls)
     }
 
     /// Derive the lifecycle status of a lease at the current ledger time.
@@ -2174,6 +2982,31 @@ impl KeyLeaseRegistry {
         SCHEMA_VERSION
     }
 
+    /// Return every public timing, bound and fee constant compiled into the
+    /// running Wasm.
+    ///
+    /// Readers use this instead of hardcoding values from documentation that
+    /// can drift after an upgrade. Pure read: reads no storage and extends no
+    /// TTL.
+    pub fn get_protocol_constants(_env: Env) -> ProtocolConstants {
+        ProtocolConstants {
+            settle_grace_period_secs: SETTLE_GRACE_PERIOD_SECS,
+            challenge_window_secs: CHALLENGE_WINDOW_SECS,
+            upgrade_delay_secs: UPGRADE_DELAY_SECS,
+            admin_transfer_window_secs: ADMIN_TRANSFER_WINDOW_SECS,
+            max_lease_duration_secs: MAX_LEASE_DURATION_SECS,
+            max_lease_deposit: MAX_LEASE_DEPOSIT,
+            max_rate_per_call: MAX_RATE_PER_CALL,
+            max_protocol_fee_bps: MAX_PROTOCOL_FEE_BPS,
+            basis_points_denominator: BASIS_POINTS_DENOMINATOR,
+            max_page_size: MAX_PAGE_SIZE,
+            max_revoke_batch: MAX_REVOKE_BATCH,
+            max_bump_batch: MAX_BUMP_BATCH,
+            max_finalize_batch: MAX_FINALIZE_BATCH,
+            max_attestor_set_size: MAX_ATTESTOR_SET_SIZE,
+        }
+    }
+
     /// Number of calls still available on a lease (zero once settled/expired).
     /// Number of calls still available on a lease (zero once settled/expired).
     /// Pure read.
@@ -2194,8 +3027,9 @@ impl KeyLeaseRegistry {
 
     /// Fetch the single-key settlement attestor configured for `service_id`,
     /// if any. Pure read: extends no TTL.
-    pub fn get_service_attestor(env: Env, service_id: u64) -> Option<BytesN<32>> {
-        storage::get_service_attestor(&env, service_id)
+    pub fn get_service_attestor(env: Env, service_id: u64) -> Result<Option<BytesN<32>>, Error> {
+        let _ = storage::get_service(&env, service_id)?;
+        Ok(storage::get_service_attestor(&env, service_id))
     }
 
     /// Fetch the M-of-N threshold attestor configuration for `service_id`, if
@@ -2207,6 +3041,27 @@ impl KeyLeaseRegistry {
     /// Query whether the registry is currently paused by admin emergency action.
     ///
     /// An upgraded deployment that has never called `pause` reports `false`.
+    /// Total token value currently held in escrow for leases: every
+    /// `locked_deposit` not yet paid out. A lease counts from creation until
+    /// its funds leave escrow — approved early cancellation, revocation, or
+    /// finalization / challenge resolution of its settlement. Proposing a
+    /// settlement does not change it, because the funds stay in escrow during
+    /// the challenge window.
+    ///
+    /// Leases created before this counter existed are not included; their
+    /// release lowers the counter no further than zero. Read-only: it never
+    /// extends a TTL.
+    pub fn total_locked(env: Env) -> i128 {
+        storage::total_locked(&env)
+    }
+
+    /// The configured escrow cap (`None` when uncapped) and the current
+    /// [`KeyLeaseRegistry::total_locked`]. Read-only.
+    pub fn get_escrow_cap(env: Env) -> (Option<i128>, i128) {
+        (storage::escrow_cap(&env), storage::total_locked(&env))
+    }
+
+    /// Return whether the registry is currently paused.
     pub fn is_paused(env: Env) -> bool {
         storage::is_paused(&env)
     }
@@ -2277,6 +3132,31 @@ impl KeyLeaseRegistry {
     }
 }
 
+/// Load a settlement and prove it may be finalized now: it exists, is still
+/// pending, carries no active challenge, and its challenge window has
+/// closed. Returns the settlement with its payout, refund and locked
+/// protocol fee, moving no funds — the batch entry point validates every
+/// lease through here before paying any of them.
+fn finalizable_settlement(
+    env: &Env,
+    lease_id: u64,
+) -> Result<(Settlement, i128, i128, Option<SettlementFee>), Error> {
+    let settlement = storage::get_settlement(env, lease_id)?;
+    match settlement.state {
+        SettlementState::Finalized => return Err(Error::SettlementFinalized),
+        SettlementState::Challenged => return Err(Error::SettlementChallenged),
+        SettlementState::Pending => {}
+    }
+
+    if env.ledger().timestamp() < settlement.challengeable_until {
+        return Err(Error::ChallengeWindowStillOpen);
+    }
+
+    let (payout, refund) = (settlement.payout, settlement.refund);
+    let fee = storage::get_settlement_fee(env, lease_id);
+    Ok((settlement, payout, refund, fee))
+}
+
 /// Release the funds recorded in `settlement` and mark it finalized.
 ///
 /// checks-effects-interactions: the finalized state is persisted before any
@@ -2336,6 +3216,122 @@ fn pay_settlement(
     Ok(())
 }
 
+/// The settlement split for `lease` at `verified_calls`, shared by the
+/// settlement write path and `preview_settlement` so the two cannot drift.
+///
+/// Validation runs in the write path's order. `provider` is `Some` only on
+/// the write path, where ownership is checked in its original position;
+/// a preview passes `None` and skips exactly that check.
+fn settlement_split(
+    env: &Env,
+    lease: &Lease,
+    verified_calls: u32,
+    provider: Option<&Address>,
+) -> Result<SettlementPreview, Error> {
+    if lease.settled {
+        return Err(Error::LeaseAlreadySettled);
+    }
+    if verified_calls > lease.allocated_calls {
+        return Err(Error::InvalidCalls);
+    }
+
+    let service = storage::get_service(env, lease.service_id)?;
+    if let Some(provider) = provider {
+        if service.provider != *provider {
+            return Err(Error::Unauthorized);
+        }
+    }
+
+    let now = env.ledger().timestamp();
+    let fully_consumed = verified_calls == lease.allocated_calls;
+    if now < lease.expires_at && !fully_consumed {
+        return Err(Error::LeaseNotSettleable);
+    }
+
+    // Settle at the rate the lease was created at, not the service's
+    // current rate: `locked_deposit` was escrowed as
+    // `original_rate * allocated_calls`, so the original rate is recovered
+    // by exact division. A later `update_service` cannot change the rate
+    // of an existing lease or its `locked_deposit`.
+    let rate_per_call = lease
+        .locked_deposit
+        .checked_div(lease.allocated_calls as i128)
+        .ok_or(Error::Overflow)?;
+    let earned = rate_per_call
+        .checked_mul(verified_calls as i128)
+        .ok_or(Error::Overflow)?;
+    let refund = lease
+        .locked_deposit
+        .checked_sub(earned)
+        .ok_or(Error::Overflow)?;
+    let fee_bps = storage::protocol_fee_bps(env);
+    let protocol_fee = calculate_protocol_fee(earned, fee_bps)?;
+    let payout = earned.checked_sub(protocol_fee).ok_or(Error::Overflow)?;
+    if protocol_fee > 0 && storage::fee_recipient(env).is_none() {
+        return Err(Error::FeeRecipientNotSet);
+    }
+    let challengeable_until = now
+        .checked_add(CHALLENGE_WINDOW_SECS)
+        .ok_or(Error::Overflow)?;
+
+    Ok(SettlementPreview {
+        lease_id: lease.lease_id,
+        verified_calls,
+        earned,
+        protocol_fee,
+        payout,
+        refund,
+        challengeable_until,
+    })
+}
+
+/// The early-cancellation split for `lease` at `verified_calls`, shared by
+/// `approve_early_cancel` and `preview_early_cancel` so the two cannot drift.
+///
+/// The caller checks the lease is unsettled (and, on the write path, that a
+/// cancellation was requested) before calling, preserving the write path's
+/// error order.
+fn early_cancel_split(
+    env: &Env,
+    lease: &Lease,
+    verified_calls: u32,
+) -> Result<EarlyCancelPreview, Error> {
+    if verified_calls > lease.allocated_calls {
+        return Err(Error::InvalidCalls);
+    }
+
+    let service = storage::get_service(env, lease.service_id)?;
+    let rate = service.rate_per_call;
+
+    // Refund is the unused-call value. `verified_calls <= allocated_calls`,
+    // so the subtraction cannot underflow, and the multiplication is
+    // checked like every other money path. Rate is a per-call integer, so
+    // no division or rounding is involved. The sum must reproduce the locked
+    // deposit exactly, so a rate change since creation fails here exactly as
+    // it fails the write path instead of previewing a split that could never
+    // be released.
+    let unused_calls = lease
+        .allocated_calls
+        .checked_sub(verified_calls)
+        .ok_or(Error::Overflow)?;
+    let payout = rate
+        .checked_mul(verified_calls as i128)
+        .ok_or(Error::Overflow)?;
+    let refund = rate
+        .checked_mul(unused_calls as i128)
+        .ok_or(Error::Overflow)?;
+    if payout.checked_add(refund) != Some(lease.locked_deposit) {
+        return Err(Error::Overflow);
+    }
+
+    Ok(EarlyCancelPreview {
+        lease_id: lease.lease_id,
+        verified_calls,
+        payout,
+        refund,
+    })
+}
+
 /// Ensure `caller` is the provider that owns the lease's service.
 fn require_lease_provider(env: &Env, lease: &Lease, caller: &Address) -> Result<(), Error> {
     let service = storage::get_service(env, lease.service_id)?;
@@ -2354,6 +3350,22 @@ fn require_admin(env: &Env, caller: &Address) -> Result<(), Error> {
     Ok(())
 }
 
+fn check_service_limits(
+    env: &Env,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+) -> Result<(), Error> {
+    let limits = storage::get_service_limits(env, service_id);
+    if limits.max_calls > 0 && requested_calls > limits.max_calls {
+        return Err(Error::ServiceLimitExceeded);
+    }
+    if limits.max_duration_secs > 0 && duration_secs > limits.max_duration_secs {
+        return Err(Error::ServiceLimitExceeded);
+    }
+    Ok(())
+}
+
 /// Fund the escrow and record the lease, shared by `create_lease` and
 /// `create_lease_for`.
 ///
@@ -2366,6 +3378,7 @@ fn mint_lease(
     service_id: u64,
     requested_calls: u32,
     duration_secs: u64,
+    reference_hash: BytesN<32>,
 ) -> Result<u64, Error> {
     // Both lease-creation entry points funnel through here, so a pause cannot
     // be bypassed by the delegated `create_lease_for` path.
@@ -2383,8 +3396,17 @@ fn mint_lease(
     }
 
     let service = storage::get_service(env, service_id)?;
+    if storage::is_service_retired(env, service_id) {
+        return Err(Error::ServiceRetired);
+    }
     if !service.is_active {
         return Err(Error::ServiceInactive);
+    }
+    check_service_limits(env, service_id, requested_calls, duration_secs)?;
+    if let Some(max_open) = storage::get_service_open_lease_limit(env, service_id) {
+        if storage::open_lease_count(env, service_id, consumer) >= max_open {
+            return Err(Error::OpenLeaseLimitExceeded);
+        }
     }
 
     // Escrow math is checked: an overflowing deposit must never be
@@ -2408,6 +3430,14 @@ fn mint_lease(
     // fail before mutating state.
     let token_addr = storage::get_token(env).ok_or(Error::TokenNotSet)?;
 
+    // The escrow cap is checked before any state write or token call.
+    let new_total = storage::total_locked(env)
+        .checked_add(required_deposit)
+        .ok_or(Error::Overflow)?;
+    if storage::escrow_cap(env).is_some_and(|cap| new_total > cap) {
+        return Err(Error::EscrowCapExceeded);
+    }
+
     let now = env.ledger().timestamp();
     let expires_at = now.checked_add(duration_secs).ok_or(Error::Overflow)?;
 
@@ -2422,11 +3452,14 @@ fn mint_lease(
         locked_deposit: required_deposit,
         settled: false,
         created_at: now,
+        reference_hash: reference_hash.clone(),
     };
 
     // checks-effects-interactions: the lease exists before the token is
     // called, and the whole transaction reverts if the transfer does.
     storage::save_lease(env, &lease);
+    storage::increment_open_leases(env, service_id, consumer)?;
+    storage::set_total_locked(env, new_total);
     storage::extend_instance_ttl(env);
     // `get_service` above is a pure read, so an actively-leased service is
     // kept alive by the lease that consumes it.
@@ -2448,6 +3481,7 @@ fn mint_lease(
         expires_at,
         locked_deposit: required_deposit,
         rate_per_call: service.rate_per_call,
+        reference_hash,
     }
     .publish(env);
 
@@ -2464,9 +3498,13 @@ fn verify_attestation(
     verified_calls: u32,
     attestation: &UsageAttestation,
 ) -> Result<(), Error> {
-    // Check that the attestation is not stale.
-    if env.ledger().timestamp() > attestation.valid_until {
+    // Check that the attestation is not stale and not valid too far ahead.
+    let now = env.ledger().timestamp();
+    if now > attestation.valid_until {
         return Err(Error::AttestationStale);
+    }
+    if attestation.valid_until > now.saturating_add(MAX_ATTESTATION_VALIDITY_SECS) {
+        return Err(Error::AttestationValidityTooLong);
     }
 
     // Check that the attestation names the correct lease and service.
@@ -2498,6 +3536,7 @@ fn verify_attestation(
     // before settlement writes or token transfers are reached.
     let message = usage_attestation_message(
         env,
+        &env.current_contract_address(),
         attestation.lease_id,
         attestation.service_id,
         attestation.verified_calls,
@@ -2558,8 +3597,12 @@ fn verify_threshold_attestation(
     verified_calls: u32,
     attestation: &ThresholdUsageAttestation,
 ) -> Result<(), Error> {
-    if env.ledger().timestamp() > attestation.valid_until {
+    let now = env.ledger().timestamp();
+    if now > attestation.valid_until {
         return Err(Error::AttestationStale);
+    }
+    if attestation.valid_until > now.saturating_add(MAX_ATTESTATION_VALIDITY_SECS) {
+        return Err(Error::AttestationValidityTooLong);
     }
     if attestation.lease_id != lease.lease_id {
         return Err(Error::AttestationMismatch);
@@ -2622,6 +3665,7 @@ fn verify_threshold_attestation(
 
     let message = usage_attestation_message(
         env,
+        &env.current_contract_address(),
         attestation.lease_id,
         attestation.service_id,
         attestation.verified_calls,
@@ -2732,9 +3776,16 @@ fn revoke_batch(env: &Env, consumer: Address, ids: soroban_sdk::Vec<u64>) -> Res
     for mut lease in leases.iter() {
         lease.settled = true;
         storage::save_lease(env, &lease);
+        storage::decrement_open_leases(env, lease.service_id, &lease.consumer);
         storage::mark_lease_revoked(env, &lease);
         storage::remove_cancel_request(env, lease.lease_id);
+        // A pending lease transfer is not removed here: the batch footprint
+        // is budgeted to the ledger-write limit, and an extra key per lease
+        // would exceed it. `accept_lease_transfer` rejects a settled lease
+        // with `LeaseNotTransferable`, so the stale proposal is inert until the
+        // consumer cancels or replaces it.
     }
+    storage::release_locked(env, total)?;
     if total > 0 {
         let token = storage::get_token(env).ok_or(Error::TokenNotSet)?;
         transfer_exact(

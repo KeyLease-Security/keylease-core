@@ -90,6 +90,35 @@ entry) cost ~20 XLM, a following 10-call lease cost ~5.6 XLM, and settlement is
 a few thousand stroops. Mainnet rent parameters differ; size allotments against
 real fees before quoting per-call prices.
 
+## Archival and retention expectations
+
+The on-chain record is not permanent. Lease and settlement entries have a
+bounded lifetime, and a public RPC serves `getEvents` only for a rolling window
+of ledgers (about seven days on Testnet). A provider or indexer must keep its
+own copy of anything it needs later.
+
+- **Persist locally:** active leases, settled ids, settlements awaiting
+  finalisation, service definitions and the latest processed ledger. See
+  [Integration - Archival and retention expectations](integration.md#archival-and-retention-expectations).
+- **What can disappear:** lease entries after their term plus the grace window,
+  settlements and service stats after about 30 days, and every event older than
+  the RPC window.
+- **Checkpointing:** persist `last_indexed_ledger` atomically after every poll
+  and resume from `last_indexed_ledger + 1`. If the cursor has fallen behind
+  `oldestLedger`, rebuild from `service_count` and `lease_count` and the read
+  views, then continue from `oldestLedger`.
+
+```bash
+# Read the window the endpoint is currently serving.
+stellar events --id $REGISTRY --network testnet --start-ledger 1 --limit 1
+
+# Keep a lease readable while it is only being read.
+stellar contract invoke --id $REGISTRY --source-account indexer --network testnet   -- bump_lease --lease_id 1
+
+# Keep a service readable.
+stellar contract invoke --id $REGISTRY --source-account indexer --network testnet   -- bump_service --service_id 1
+```
+
 ## Mainnet
 
 | Field | Value |
@@ -107,6 +136,37 @@ Before any mainnet transaction, follow the maintainer-approved
 [Mainnet deployment and key-custody runbook](mainnet-runbook.md). It defines
 the audit gate, multisig custody, exact deploy/verify/monitor/upgrade commands,
 expected outputs, and rollback procedure.
+
+## Release compatibility matrix
+
+This matrix maps each workspace release to the Wasm hash, storage schema and
+event schema it introduced, and the migration needed when upgrading to it. Values
+come from the release notes in [`docs/releases/`](releases/) and the Testnet
+deployment record on this page. `Not recorded` means no release note or
+deployment record lists a hash for that release.
+
+| Release | Workspace version | Wasm hash | Storage schema | Event schema | Migration requirement |
+| --- | --- | --- | --- | --- | --- |
+| v0.1.0 | `0.1.0` | Not recorded | `0` (legacy, no schema stamp) | None (no events) | None |
+| v0.2.0 | `0.2.0` | Not recorded | `0` (legacy, no schema stamp) | `0` (pre-versioning events) | None; v0.3.0 adds the `0 -> 1` migration below |
+| v0.2.1 | `0.2.1` | `5362d4cb866a0405f17d1adfe8179e63afaca8a7dc741df3c3b87ee0ab75146a` | `0` (legacy, no schema stamp) | `0` (pre-versioning events) | None; v0.3.0 adds the `0 -> 1` migration below |
+| v0.3.0 | `0.3.0` | Not recorded | `1` | `1` | Required from v0.2.x: run `migrate` after the first upgrade (`0 -> 1`); schema-gated calls return `SchemaMigrationRequired` (38) until it succeeds |
+| `0.4.0` (unreleased) | `0.4.0` | Not recorded | `1` | `2` | None; storage remains schema `1`, and `lease_created` adds `reference_hash` under event schema `2` |
+
+Notes on the rows:
+
+- **v0.2.1** is the only build with a recorded Wasm hash today. The live Testnet
+  deployment in the table above runs v0.2.1 with hash
+  `5362d4cb866a0405f17d1adfe8179e63afaca8a7dc741df3c3b87ee0ab75146a`.
+- **v0.3.0** is the first release that stamps a storage schema. Existing v0.2.x
+  data is legacy schema `0`, and the `0 -> 1` migration writes the stamp without
+  rewriting service or lease records. Its release notes state event schema `1`.
+- **`0.4.0`** is the current workspace version in `Cargo.toml` and is not yet
+  tagged. Its row records the state on `main`: storage schema `1` in
+  `contracts/registry/src/storage.rs` and event schema `2` in
+  `contracts/registry/src/events.rs`, matching the `[Unreleased]` entry in
+  [`CHANGELOG.md`](https://github.com/KeyLease-Security/keylease-core/blob/main/CHANGELOG.md).
+  Replace this row when `docs/releases/v0.4.0.md` is written.
 
 ## Verifying a listed address
 
@@ -168,7 +228,10 @@ embedded metadata and does not prove the rest of the bytecode matches).
 2. Copy the printed values into the Testnet table above, including the contract
    version.
 3. Record the deployment ledger so `stellar events` can be replayed.
-4. Commit the change and tag the release so the addresses are tied to a
+4. Add the release to the [Release compatibility matrix](#release-compatibility-matrix)
+   with the workspace version, Wasm hash, storage schema version, event schema
+   version and migration requirement.
+5. Commit the change and tag the release so the addresses are tied to a
    specific revision.
 
 ### Recording a post-reset deployment

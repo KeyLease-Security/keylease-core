@@ -107,10 +107,10 @@ STUB
   grep -q 'events ' "$STUB_LOG"
 
   # Extract the message hex and signature hex and verify Ed25519 signature via node:crypto
-  MSG_HEX="$(printf '%s\n' "$output" | sed -n 's/.*message (57 bytes hex): \([0-9a-f]*\).*/\1/p')"
+  MSG_HEX="$(printf '%s\n' "$output" | sed -n 's/.*message (89 bytes hex): \([0-9a-f]*\).*/\1/p')"
   SIG_HEX="$(printf '%s\n' "$output" | sed -n 's/.*signature (64 bytes)  : \([0-9a-f]*\).*/\1/p')"
   PUB_HEX="$(printf '%s\n' "$output" | sed -n 's/.*attestor pubkey : \([0-9a-f]*\).*/\1/p')"
-  [ "${#MSG_HEX}" -eq 114 ]
+  [ "${#MSG_HEX}" -eq 178 ]
   [ "${#SIG_HEX}" -eq 128 ]
   [ "${#PUB_HEX}" -eq 64 ]
 

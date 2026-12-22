@@ -7,7 +7,7 @@
 #   1. Generates or loads a test Ed25519 attestor keypair (seed stays on disk, mode 0600)
 #   2. Registers the attestor public key on the demo service (set_service_attestor)
 #   3. Creates a lease as the sandbox consumer (create_lease)
-#   4. Builds the canonical 57-byte usage_attestation_message and signs it with Ed25519
+#   4. Builds the canonical 89-byte usage_attestation_message and signs it with Ed25519
 #   5. Submits settle_lease_attested as the sandbox provider
 #   6. Finalizes the settlement after the 24-hour challenge window (or via --advance-ledger-cmd)
 #   7. Reads the emitted contract events from the local ledger
@@ -152,6 +152,7 @@ run_capture() {
 # Keeps the example dependency-free on macOS and Linux and never prints the seed.
 ed25519_python() {
   python3 - "$@" <<'PY'
+import base64
 import hashlib
 import os
 import secrets
@@ -268,8 +269,11 @@ elif mode == "sign":
     service_id = int(sys.argv[4])
     verified_calls = int(sys.argv[5])
     valid_until = int(sys.argv[6])
+    # 32-byte registry contract id: strkey payload without version and checksum.
+    contract_id = base64.b32decode(sys.argv[7])[1:33]
     msg = (
-        b"keylease/usage-attestation/v1"
+        b"keylease/usage-attestation/v2"
+        + contract_id
         + lease_id.to_bytes(8, "big")
         + service_id.to_bytes(8, "big")
         + verified_calls.to_bytes(4, "big")
@@ -454,8 +458,8 @@ if [ "$DRY_RUN" = "1" ]; then
   plan "sign usage_attestation_message" "lease_id=$LEASE_ID" "service_id=$KEYLEASE_SERVICE_ID" "verified_calls=$CALLS" "valid_until=$VALID_UNTIL"
 else
   VALID_UNTIL=$((LEDGER_TIME + VALID_FOR_SECS))
-  read -r MSG_HEX SIGNATURE_HEX <<<"$(ed25519_python sign "$ATTESTOR_KEY_FILE" "$LEASE_ID" "$KEYLEASE_SERVICE_ID" "$CALLS" "$VALID_UNTIL")"
-  info "message (57 bytes hex): $MSG_HEX"
+  read -r MSG_HEX SIGNATURE_HEX <<<"$(ed25519_python sign "$ATTESTOR_KEY_FILE" "$LEASE_ID" "$KEYLEASE_SERVICE_ID" "$CALLS" "$VALID_UNTIL" "$KEYLEASE_CONTRACT_ID")"
+  info "message (89 bytes hex): $MSG_HEX"
   info "valid_until           : $VALID_UNTIL"
   info "signature (64 bytes)  : $SIGNATURE_HEX"
 fi

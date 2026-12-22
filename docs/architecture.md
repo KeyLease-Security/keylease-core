@@ -66,6 +66,10 @@ token boundary is a cross-contract call, so the money paths follow
 checks-effects-interactions and are tested against fee-on-transfer and
 re-entrant tokens.
 
+Each deployment uses one escrow token, and the capped protocol fee is charged
+only on provider earnings. The [ADR](design/286-single-escrow-token-and-fee-model.md)
+records the decision, the rejected alternatives and the limits.
+
 ### Consumers of the ledger
 
 There is no privileged off-chain service. Anyone can observe the protocol using
@@ -224,7 +228,9 @@ was never paid for.
 | Path | Who authenticates | State written first | Token transfers out |
 | --- | --- | --- | --- |
 | `create_lease` | consumer | `Lease(lease_id)`, `LeaseCount` | — (one transfer **in**) |
-| `transfer_lease` | current consumer | `Lease.consumer`, pending cancel request cleared | — |
+| `propose_lease_transfer` | current consumer | `PendingLeaseTransfer(lease_id)`; lease unchanged | — |
+| `accept_lease_transfer` | proposed recipient | `Lease.consumer`, pending cancel request, delegate and proposal cleared | — |
+| `transfer_lease` | current consumer | `Lease.consumer`, pending cancel request and transfer proposal cleared | — |
 | `settle_lease` → `finalize_settlement` | provider, then anyone after the challenge window | `used_calls`, `settled = true`, then `Settlement.state = Finalized` | payout + refund |
 | `revoke_expired_lease` | consumer (must be the lease's) | `settled = true` | full `locked_deposit` |
 
@@ -255,6 +261,7 @@ claims to represent, and the consumer always has an exit.
 | `Admin`, `Token` | instance | extended on every state change (≈30 days) |
 | `SchemaVersion` | instance | stamped by `init`, rewritten by `migrate`; see [Storage schema migrations](deployment.md#storage-schema-migrations) |
 | `PendingAdmin` | instance | single admin hand-over awaiting acceptance; shares the instance TTL |
+| `PendingLeaseTransfer(u64)` | persistent | proposed two-step lease transfer; standard ~30-day TTL, removed on accept/cancel/settle/direct transfer |
 | `ServiceCount`, `LeaseCount` | instance | same as instance |
 | `Service(u64)` | persistent | extended on save and by `bump_service` (≈30 days) |
 | `Lease(u64)` | persistent | extended for the lease's remaining term **plus** the 24h grace window and a one-day read buffer, or by `bump_lease` |
@@ -290,8 +297,10 @@ explicit bump entry points are the only way to keep such state alive.
 | --- | --- | --- |
 | `get_admin` | `Admin` (instance) | no |
 | `get_pending_admin` | `PendingAdmin` (instance) | no |
+| `get_pending_lease_transfer` | `PendingLeaseTransfer(u64)` (persistent) | no |
 | `get_token` | `Token` (instance) | no |
 | `get_protocol_fee` | `ProtocolFeeBps`, `FeeRecipient` (instance) | no |
+| `get_protocol_constants` | none (compiled constants) | no |
 | `get_pending_upgrade` | `PendingUpgrade` (instance) | no |
 | `version` | contract metadata only | no |
 | `schema_version` | `SchemaVersion` (instance) | no |
@@ -304,6 +313,8 @@ explicit bump entry points are the only way to keep such state alive.
 | `get_lease` | `Lease(u64)` (persistent) | no |
 | `get_leases` | `Lease(u64)` entries in range | no |
 | `quote_lease` | `Service(u64)`, `Token` | no |
+| `preview_settlement` | `Lease(u64)`, `Service(u64)`, protocol fee (instance) | no |
+| `preview_early_cancel` | `Lease(u64)`, `Service(u64)` | no |
 | `lease_status` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
 | `remaining_calls` | `Lease(u64)` | no |
 | `locked_balance` | `Lease(u64)`, and `Settlement(u64)` plus `SettlementFee(u64)` when settled | no |

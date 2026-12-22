@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use stellar_xdr::curr::{Limits, ReadXdr, ScAddress, ScBytes, ScMap, ScMapEntry, ScVal};
 
 pub const CHECKPOINT_VERSION: u32 = 1;
-pub const SUPPORTED_EVENT_SCHEMA_VERSION: u32 = 1;
+pub const SUPPORTED_EVENT_SCHEMA_VERSION: u32 = 2;
 
 fn default_checkpoint_version() -> u32 {
     CHECKPOINT_VERSION

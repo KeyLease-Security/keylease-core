@@ -49,8 +49,8 @@ pub enum Error {
     /// The service has no attestor configured, so `settle_lease_attested` is the
     /// wrong entry point for it. Plain `settle_lease` is.
     AttestorNotConfigured = 18,
-    /// The service requires an attestation, and plain `settle_lease` cannot
-    /// supply one.
+    /// The service requires an attestation, and plain `settle_lease` or
+    /// `approve_early_cancel` cannot supply one.
     AttestationRequired = 19,
     /// The attestation is for a different lease, service or call count than the
     /// settlement it is presented with.
@@ -105,10 +105,10 @@ pub enum Error {
     AdminTransferExpired = 41,
     /// The proposed admin is the current admin; a transfer must change hands.
     InvalidAdmin = 42,
-    /// `register_service` was called with an all-zero `endpoint_hash`, which
-    /// commits to nothing and is treated as a placeholder. Appended after the
-    /// schema-versioning and admin-transfer codes so every number already
-    /// published keeps its meaning.
+    /// `register_service` or `update_service` was called with an all-zero
+    /// `endpoint_hash`, which commits to nothing and is treated as a placeholder.
+    /// Appended after the schema-versioning and admin-transfer codes so every
+    /// number already published keeps its meaning.
     InvalidEndpointHash = 43,
     /// The contract is currently paused by admin emergency action. New
     /// service registrations and lease creations are refused; settlements and
@@ -134,7 +134,7 @@ pub enum Error {
     UnknownAttestor = 52,
     /// Signatures are not in strictly ascending lexicographical order by signer.
     InvalidAttestorOrder = 53,
-    /// No lease ids supplied or more than MAX_REVOKE_BATCH.
+    /// No ids supplied or batch exceeds its maximum allowed size.
     InvalidBatchSize = 54,
     /// A refund batch contains a repeated id.
     DuplicateLeaseId = 55,

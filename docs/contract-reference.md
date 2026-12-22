@@ -35,7 +35,7 @@ token (checks-effects-interactions).
 `rate_per_call`, `locked_deposit`, `payout` and `refund` are `i128` amounts in
 the escrow token's **smallest unit** — base units, never whole tokens and never
 XLM. The contract does not convert, scale or round: it multiplies and adds
-integers. A lease therefore locks `rate_per_call × allocated_calls` base units,
+integers. A lease therefore locks `rate_per_call x allocated_calls` base units,
 and reading that integer as XLM is the most common integration mistake.
 
 ### Native SAC (XLM)
@@ -56,7 +56,7 @@ rate_per_call = 1,000,000 stroops
              = 1,000,000 / 10,000,000 XLM
              = 0.1 XLM per call
 
-500 calls -> locked_deposit = 1,000,000 × 500
+500 calls -> locked_deposit = 1,000,000 x 500
                             = 500,000,000 stroops
                             = 50 XLM
 ```
@@ -108,6 +108,30 @@ With a 10% protocol fee configured, a proposal for 320 verified calls splits as
 See [protocol.md — Challenged settlement with a protocol fee](protocol.md#challenged-settlement-with-a-protocol-fee-worked-example)
 for the full tables and error codes.
 
+### Protocol fee rounding
+
+`calculate_protocol_fee` computes the fee on the gross earned amount
+(`rate_per_call x verified_calls`) in basis points and rounds **down** to a
+whole token unit:
+
+```text
+fee = floor(earned x fee_bps / 10_000)
+```
+
+- `fee_bps` is capped at `MAX_PROTOCOL_FEE_BPS` (1,000 bps = 10%); higher
+  values return `FeeTooHigh`.
+- Rounding favors the provider and the consumer: the fee only shrinks, and the
+  consumer refund is never reduced by the fee.
+- Small earned amounts can round to a zero fee.
+- Revoked leases and upheld challenges pay no fee.
+
+| Earned (base units) | fee_bps | Fee | Provider receives | Consumer refund |
+| --- | --- | --- | --- | --- |
+| 0 | 1_000 | 0 | 0 | locked_deposit |
+| 1 | 1_000 | 0 | 1 | locked_deposit − 1 |
+| 10_000 | 1 | 1 | 9_999 | locked_deposit − 10_000 |
+| 320_000_000 | 1_000 | 32_000_000 | 288_000_000 | 180_000_000 |
+
 ## Constants
 
 Eleven values decide how much money a lease may lock, how much a service may
@@ -122,7 +146,7 @@ the source stays authoritative.
 | Constant | Value | Unit | Defined in | What it constrains |
 | --- | --- | --- | --- | --- |
 | `MAX_LEASE_DURATION_SECS` | `2_592_000` | seconds of lease term (= 30 days) | `lib.rs` | **caller input**: `create_lease.duration_secs` |
-| `MAX_LEASE_DEPOSIT` | `1_000_000_000_000` | escrow-token base units (= 100,000 of a 7-decimal token) | `lib.rs` | **caller input**: the `rate_per_call × requested_calls` product |
+| `MAX_LEASE_DEPOSIT` | `1_000_000_000_000` | escrow-token base units (= 100,000 of a 7-decimal token) | `lib.rs` | **caller input**: the `rate_per_call x requested_calls` product |
 | `MAX_RATE_PER_CALL` | `1_000_000_000_000` | escrow-token base units per call | `lib.rs` | **caller input**: `register_service.rate_per_call` |
 | `MAX_PROTOCOL_FEE_BPS` | `1_000` | basis points (= 10%) | `lib.rs` | **admin input**: `set_protocol_fee.fee_bps` |
 | `BASIS_POINTS_DENOMINATOR` | `10_000` | basis points (= 100%) | `lib.rs` | nothing directly: the fee-rate denominator |
@@ -131,7 +155,7 @@ the source stays authoritative.
 | `LEDGER_BUMP_THRESHOLD` | `17_280` | ledgers remaining (≈ 1 day) | `storage.rs` | **storage only**: when an entry is worth extending |
 | `LEDGER_BUMP_EXTEND` | `518_400` | ledgers to extend to (≈ 30 days) | `storage.rs` | **storage only**: how far instance and service entries are pushed out |
 | `MAX_ENTRY_TTL_LEDGERS` | `1_555_200` | ledgers (≈ 90 days) | `storage.rs` | **storage only**: the ceiling on any single extension, whatever `expires_at` says |
-| `EVENT_SCHEMA_VERSION` | `1` | payload revision (not a release) | `events.rs` | **indexers decode by it**: the first key of every event payload |
+| `EVENT_SCHEMA_VERSION` | `2` | payload revision (not a release) | `events.rs` | **indexers decode by it**: the first key of every event payload |
 
 **Which of these bound input?** Exactly four, and they bound different things.
 Three bound caller input: `MAX_LEASE_DURATION_SECS` is compared against a number
@@ -181,7 +205,7 @@ See [protocol.md — Storage and lifetime](protocol.md#storage-and-lifetime).
 
 ### `MAX_LEASE_DEPOSIT = 1_000_000_000_000` — escrow-token base units
 
-**Why it exists:** `required_deposit` is `rate_per_call × requested_calls`, so one
+**Why it exists:** `required_deposit` is `rate_per_call x requested_calls`, so one
 extra zero in either argument multiplies straight into an escrow transfer.
 Checked arithmetic only refuses a product that does not fit `i128`; it cannot
 tell a deliberate wholesale lease from a fat-fingered one, and it cannot see a
@@ -228,8 +252,8 @@ one-call lease is already past the deposit cap.
 **Bounded range:** `0 < rate_per_call ≤ 1_000_000_000_000`; above it,
 `RateTooHigh` (37). The value is `MAX_LEASE_DEPOSIT` itself, which buys two
 properties at once — every listed service can fund at least its smallest lease,
-and the worst legal `rate_per_call × requested_calls` is
-`1_000_000_000_000 × u32::MAX` ≈ 4.3 × 10^21, below 2^72 and so inside `i128` by
+and the worst legal `rate_per_call x requested_calls` is
+`1_000_000_000_000 x u32::MAX` ≈ 4.3 x 10^21, below 2^72 and so inside `i128` by
 roughly 10^17.
 
 **Entry points:** [`register_service`](#register_service) enforces it at the
@@ -364,7 +388,7 @@ proving either: `soroban-test` does not enforce `maxEntryTtl` on `extend_ttl` �
 it accepts an over-cap extension, even `u32::MAX`, and never evicts — so the
 assertable behaviour here is the clamped value, not a host rejection.
 
-### `EVENT_SCHEMA_VERSION = 1` — payload revision
+### `EVENT_SCHEMA_VERSION = 2` — payload revision
 
 **Why it exists:** an indexer reading a stream that spans a contract upgrade needs
 to know which revision produced a record. The contract's `version` metadata says
@@ -394,7 +418,7 @@ pre-versioning contract. The branching table indexers implement lives in
 `test_schema_version_is_payload_only_topics_stay_put`.
 **If you change it:** this is the one constant whose change is an interface
 decision, and it is two edits — the metadata entry is written as a literal
-`val = "1"`, and no test compares it to the constant, so bumping one without the
+`val = "2"`, and no test compares it to the constant, so bumping one without the
 other silently publishes a lie about the stream.
 
 ---
@@ -411,7 +435,10 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `pause` | `(admin: Address) -> Result<(), Error>` | Trigger an emergency pause. |
 | `unpause` | `(admin: Address) -> Result<(), Error>` | Resume normal operations after an emergency pause. |
 | `set_token` | `(admin: Address, token: Address) -> Result<(), Error>` | Configure the SEP-41 token used to escrow deposits. |
-| `set_protocol_fee` | `(admin: Address, fee_bps: u32, fee_recipient: Option<Address>) -> Result<(), Error>` | Configure the protocol fee and its recipient. |
+| `set_protocol_fee` | `(admin: Address, fee_bps: u32, fee_recipient: Option<Address>) -> Result<(), Error>` | Propose a protocol fee change. |
+| `propose_protocol_fee` | `(admin: Address, fee_bps: u32, fee_recipient: Option<Address>) -> Result<(), Error>` | Queue a protocol fee and recipient change behind a 24-hour delay. |
+| `cancel_protocol_fee` | `(admin: Address) -> Result<(), Error>` | Cancel a pending protocol fee change. |
+| `execute_protocol_fee` | `(admin: Address) -> Result<(), Error>` | Execute a protocol fee change after the mandatory delay. |
 | `propose_upgrade` | `(admin: Address, new_wasm_hash: BytesN<32>) -> Result<(), Error>` | Queue a Wasm upgrade behind the mandatory `UPGRADE_DELAY_SECS` delay. |
 | `cancel_upgrade` | `(admin: Address) -> Result<(), Error>` | Drop a pending upgrade so it can never be executed. |
 | `execute_upgrade` | `(admin: Address) -> Result<(), Error>` | Install the pending Wasm, but only once the delay has elapsed. |
@@ -421,16 +448,22 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `accept_admin` | `(new_admin: Address) -> Result<(), Error>` | Accept a pending admin transfer and become the registry admin. |
 | `register_service` | `(provider: Address, rate_per_call: i128, endpoint_hash: BytesN<32>) -> Result<u64, Error>` | Publish a new leasable service and return its `service_id`. |
 | `set_service_active` | `(provider: Address, service_id: u64, is_active: bool) -> Result<(), Error>` | Activate or deactivate a service. |
+| `retire_service` | `(provider: Address, service_id: u64) -> Result<(), Error>` | Permanently retire a service. |
 | `update_service` | `(provider: Address, service_id: u64, rate_per_call: i128, endpoint_hash: BytesN<32>) -> Result<(), Error>` | Update the rate_per_call and/or endpoint_hash for a service. |
 | `set_service_attestor` | `(provider: Address, service_id: u64, attestor: Option<BytesN<32>>) -> Result<(), Error>` | Opt a service into, out of, or onto a different settlement attestor. |
 | `set_service_attestors` | `(provider: Address, service_id: u64, config: Option<AttestorSet>) -> Result<(), Error>` | Configure, rotate, or clear an M-of-N threshold attestor set for a service. |
 | `create_lease` | `(consumer: Address, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<u64, Error>` | Lock a deposit and mint a time-bound lease. |
 | `create_lease_for` | `(delegate: Address, consumer: Address, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<u64, Error>` | Mint a lease for `consumer`, submitted and co-signed by `delegate`. |
+| `create_lease_with_reference` | `(consumer: Address, service_id: u64, requested_calls: u32, duration_secs: u64, reference_hash: BytesN<32>) -> Result<u64, Error>` | Lock a deposit and mint a lease carrying a consumer-chosen reference hash for reconciliation (for example a digest of an invoice or order id), so the lease can be bound to an off-chain record without a separate mapping. |
+| `create_lease_for_with_reference` | `(delegate: Address, consumer: Address, service_id: u64, requested_calls: u32, duration_secs: u64, reference_hash: BytesN<32>) -> Result<u64, Error>` | Mint a lease for `consumer` carrying a reference hash, submitted and co-signed by `delegate`. |
 | `request_early_cancel` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Request an early cancellation of an active lease. |
 | `withdraw_early_cancel` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Withdraw a pending early-cancellation request. |
 | `reject_early_cancel` | `(provider: Address, lease_id: u64) -> Result<(), Error>` | Decline a pending early-cancellation request. |
 | `approve_early_cancel` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Approve an early cancellation and release the refund immediately. |
-| `transfer_lease` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<(), Error>` | Transfer a lease to a new consumer, moving the access right and the refund path together. |
+| `transfer_lease` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<(), Error>` | Transfer a lease directly to a new consumer in one step, moving the access right and the refund path together. |
+| `propose_lease_transfer` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<u64, Error>` | Propose a two-step lease transfer and return the ledger timestamp at which the proposal expires. |
+| `cancel_lease_transfer` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Withdraw the pending lease transfer for `lease_id`. |
+| `accept_lease_transfer` | `(new_consumer: Address, lease_id: u64) -> Result<(), Error>` | Accept a pending lease transfer and become the lease's consumer. |
 | `settle_lease` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Propose a settlement and open the consumer challenge window. |
 | `settle_lease_partial` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Pay a provider for an additional, cumulative usage slice without closing the lease or its remaining allotment. |
 | `partial_settle_lease` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Alias for `settle_lease_partial` with the same metered partial semantics. |
@@ -439,6 +472,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `settle_lease_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Settle a lease using a signed usage attestation. |
 | `settle_lease_threshold_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Settle a lease using an M-of-N threshold usage attestation. |
 | `finalize_settlement` | `(lease_id: u64) -> Result<(), Error>` | Release a proposed settlement after its challenge window has closed. |
+| `finalize_settlements` | `(lease_ids: Vec<u64>) -> Result<(), Error>` | Release 1 to `MAX_FINALIZE_BATCH` proposed settlements atomically. |
 | `challenge_settlement` | `(consumer: Address, lease_id: u64, evidence_hash: BytesN<32>) -> Result<(), Error>` | Dispute a proposed settlement with an evidence hash. |
 | `cancel_challenge` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Withdraw an active challenge, returning the settlement to `Pending`. |
 | `resolve_challenge` | `(admin: Address, lease_id: u64, upheld: bool) -> Result<(), Error>` | Resolve an active challenge. |
@@ -449,19 +483,26 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `get_token` | `() -> Result<Address, Error>` | Return the configured escrow token, or `TokenNotSet`. |
 | `get_protocol_fee` | `() -> (u32, Option<Address>)` | Return the configured protocol fee in basis points and its recipient. |
 | `get_pending_upgrade` | `() -> Option<PendingUpgrade>` | Pending upgrade waiting out its delay, if one has been proposed. |
+| `get_pending_protocol_fee` | `() -> Option<PendingProtocolFee>` | Pending protocol fee change waiting out its delay, if one has been proposed. |
 | `get_pending_admin` | `() -> Option<PendingAdminTransfer>` | The pending admin transfer, if any. |
+| `get_pending_lease_transfer` | `(lease_id: u64) -> Option<PendingLeaseTransfer>` | The pending lease transfer for `lease_id`, if any. |
 | `version` | `() -> String` | Version string embedded in the Wasm by `contractmeta!`. |
 | `schema_version` | `() -> Result<u32, Error>` | Storage schema the stored data conforms to. |
 | `code_schema_version` | `() -> u32` | Storage schema the running Wasm was built for (`SCHEMA_VERSION`). |
+| `get_protocol_constants` | `() -> ProtocolConstants` | Return every public timing, bound and fee constant compiled into the running Wasm. |
 | `service_count` | `() -> u64` | Total number of services registered. |
 | `lease_count` | `() -> u64` | Total number of leases ever created. |
 | `get_service` | `(service_id: u64) -> Result<Service, Error>` | Fetch a registered service. |
-| `get_service_attestor` | `(service_id: u64) -> Option<BytesN<32>>` | Fetch the single-key settlement attestor configured for `service_id`, if any. |
+| `get_service_attestor` | `(service_id: u64) -> Result<Option<BytesN<32>>, Error>` | Fetch the single-key settlement attestor configured for `service_id`, if any. |
 | `get_service_attestors` | `(service_id: u64) -> Option<AttestorSet>` | Fetch the M-of-N threshold attestor configuration for `service_id`, if any. |
 | `services_for_provider` | `(provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | List the services `provider` owns, oldest first, one bounded page at a time. |
+| `is_service_retired` | `(service_id: u64) -> Result<bool, Error>` | Whether the service has been permanently retired. |
+| `leases_for_consumer` | `(consumer: Address, after: u32, limit: u32) -> Result<ConsumerLeasePage, Error>` | List lease ids currently owned by `consumer`, in ascending creation order. |
 | `get_lease` | `(lease_id: u64) -> Result<Lease, Error>` | Fetch a lease. |
 | `get_lease_bundle` | `(lease_id: u64) -> Result<LeaseBundle, Error>` | Fetch a lease and its derived admission state in a single read. |
 | `quote_lease` | `(service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | Predict what `KeyLeaseRegistry::create_lease` would lock, without auth or a transfer. |
+| `preview_settlement` | `(lease_id: u64, verified_calls: u32) -> Result<SettlementPreview, Error>` | Predict the split `KeyLeaseRegistry::settle_lease` would propose, without auth and without proposing anything. |
+| `preview_early_cancel` | `(lease_id: u64, verified_calls: u32) -> Result<EarlyCancelPreview, Error>` | Predict the split `KeyLeaseRegistry::approve_early_cancel` would release, without auth and without cancelling anything. |
 | `lease_status` | `(lease_id: u64) -> Result<LeaseStatus, Error>` | Derive the lifecycle status of a lease at the current ledger time. |
 | `service_stats` | `(service_id: u64) -> Result<ServiceStats, Error>` | Lifetime settlement totals for a service: leases settled, calls billed and tokens paid out. |
 | `provider_stats` | `(provider: Address) -> ProviderStats` | Lifetime settlement totals across every service owned by `provider`. |
@@ -470,7 +511,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `remaining_calls` | `(lease_id: u64) -> Result<u32, Error>` | Number of calls still available on a lease (zero once settled/expired). |
 | `locked_balance` | `(lease_id: u64) -> Result<i128, Error>` | Escrow balance owed to a lease, in token stroops, at the current ledger time. |
 | `get_settlement` | `(lease_id: u64) -> Result<Settlement, Error>` | Fetch the settlement proposed for a lease. |
-| `is_paused` | `() -> bool` | Query whether the registry is currently paused by admin emergency action. |
+| `is_paused` | `() -> bool` | Return whether the registry is currently paused. |
 | `get_services` | `(start: u64, limit: u32) -> Result<ServicePage, Error>` | One bounded page of the service catalogue, ascending by id. |
 | `get_leases` | `(start: u64, limit: u32) -> Result<LeasePage, Error>` | One bounded page of the lease record, ascending by id. |
 | `set_usage_delegate` | `(consumer: Address, lease_id: u64, delegate: Option<Address>) -> Result<(), Error>` | Grant service access to one presenter, or pass None to revoke access. |
@@ -478,6 +519,16 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `get_active_services` | `(after: u64, limit: u32) -> Result<ServicePage, Error>` | Read active services from a bounded range, passing next_start as after. |
 | `get_challenged_leases` | `(after: u64, limit: u32) -> Result<ChallengePage, Error>` | List open challenges by ascending lease id, strictly after the cursor. |
 | `revoke_expired_leases` | `(consumer: Address, lease_ids: Vec<u64>) -> Result<(), Error>` | Revoke 1 to 12 distinct expired leases and refund their owner atomically. |
+| `bump_services` | `(service_ids: Vec<u64>) -> Result<(), Error>` | Extend the storage entries of 1 to 20 distinct registered services atomically. |
+| `set_service_limits` | `(provider: Address, service_id: u64, max_calls: u32, max_duration_secs: u64) -> Result<(), Error>` | Configure or clear per-service maximum calls and duration for new leases. |
+| `get_service_limits` | `(service_id: u64) -> Result<ServiceLimits, Error>` | Read a service's configured lease limits (zeros mean unset / protocol default). |
+| `set_service_open_lease_limit` | `(provider: Address, service_id: u64, max_open_leases: Option<u32>) -> Result<(), Error>` | Set or clear the per-consumer cap on simultaneously unsettled leases for a service. |
+| `get_service_open_lease_limit` | `(service_id: u64) -> Result<Option<u32>, Error>` | Read a service's per-consumer open-lease cap (`None` means no cap). |
+| `approve_early_cancel_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Approve an early cancellation with a signed usage attestation. |
+| `approve_early_cancel_threshold` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Approve an early cancellation with an M-of-N threshold usage attestation. |
+| `set_escrow_cap` | `(admin: Address, cap: Option<i128>) -> Result<(), Error>` | Set or clear the cap on the total value held in escrow. |
+| `total_locked` | `() -> i128` | Query whether the registry is currently paused by admin emergency action. |
+| `get_escrow_cap` | `() -> (Option<i128>, i128)` | The configured escrow cap (`None` when uncapped) and the current `KeyLeaseRegistry::total_locked`. |
 <!-- END ABI_FUNCTIONS -->
 
 ---
@@ -513,17 +564,34 @@ Point the registry at the SEP-41 token used for every deposit and payout.
 
 - **Caller / auth:** `admin`, and `admin` must match the stored admin.
 - **Trigger:** once at setup; again only to migrate the escrow asset.
+- **Preconditions:** `token` is not the registry's own address; a new token
+  answers a read-only SEP-41 `balance(registry)` probe, and no lease is active
+  or unsettled.
 - **State:** sets `Token`; extends instance TTL.
 - **Events:** `escrow_token_set { admin, token }` — only when the token actually
   changes.
-- **Errors:** `NotInitialized`, `Unauthorized`.
+- **Errors:** `NotInitialized`, `Unauthorized`, `InvalidToken`,
+  `InvalidTokenInterface`, `EscrowTokenLocked`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
 - **Notes:** the native Stellar Asset Contract (SAC) is the usual value. Changing
-  the token while leases are unsettled is a migration hazard — settle first.
+  the token is locked while any lease is live or has a pending/challenged
+  settlement. Settled or revoked leases no longer hold escrow and do not block
+  a migration. The
+  registry's own address is rejected with `InvalidToken` before any storage
+  write, so escrow calls can never re-enter the registry through the token
+  interface. Before a new token is stored, `set_token` calls
+  `balance(registry)` as a read-only probe and rejects an address that does not
+  answer with `InvalidTokenInterface`; the failed probe writes nothing and emits
+  no event. The probe is only an interface check: it moves no tokens, proves
+  only that `balance(Address) -> i128` is exported and callable, and cannot
+  prove that `transfer` exists, behaves exactly, or stays compatible later.
+  Every deposit, payout and refund therefore still verifies exact balance deltas
+  at transfer time (`InvalidTokenBehavior`).
 - **Idempotent:** calling `set_token` with the token that is already configured
-  returns `Ok(())` and does nothing — no storage write, no TTL extension and no
-  event — so a repeated call cannot be mistaken for a migration. Auth and the
-  stored-admin check still run first, so an unauthorized caller receives
-  `Unauthorized` either way.
+  returns `Ok(())` and does nothing — no storage write, no TTL extension, no
+  probe and no event — so a repeated call cannot be mistaken for a migration.
+  Auth and the stored-admin check still run first, so an unauthorized caller
+  receives `Unauthorized` either way.
 
 ### `set_protocol_fee`
 
@@ -536,7 +604,9 @@ pub fn set_protocol_fee(
 ) -> Result<(), Error>
 ```
 
-Configure the protocol fee charged on provider earnings, and its recipient.
+Deprecated compatibility entry point. It is retained for migration; new
+integrations should use `propose_protocol_fee` so a fee change has a public
+24-hour warning period.
 
 - **Caller / auth:** `admin`, and `admin` must match the stored admin.
 - **Preconditions:** `fee_bps ≤ MAX_PROTOCOL_FEE_BPS` (1,000 bps = 10%). A
@@ -551,6 +621,67 @@ Configure the protocol fee charged on provider earnings, and its recipient.
   locked when `settle_lease` proposes a split, so changing it later does not
   alter a settlement already inside its challenge window. The fee is never
   charged on a revoked lease or on the unused consumer refund.
+
+### `propose_protocol_fee`
+
+```rust
+pub fn propose_protocol_fee(env: Env, admin: Address, fee_bps: u32,
+                            fee_recipient: Option<Address>) -> Result<(), Error>
+```
+
+Queues a fee and recipient change for 24 hours. A new proposal replaces the
+pending proposal and restarts the delay.
+
+- **State:** stores `PendingProtocolFee` with `fee_bps`, `fee_recipient`, and
+  `execute_after`.
+- **Events:** `protocol_fee_proposed { schema_version, admin, fee_bps,
+  fee_recipient, execute_after }`.
+- **Errors:** the same validation errors as `set_protocol_fee`,
+  plus `SchemaMigrationRequired` / `SchemaVersionUnsupported`.
+
+### `cancel_protocol_fee`
+
+Cancels the pending fee proposal. It emits `protocol_fee_canceled` and fails
+with `NoPendingProtocolFee` when no proposal exists.
+
+### `execute_protocol_fee`
+
+Applies a pending fee proposal only at or after `execute_after`. Execution
+before the delay fails with `ProtocolFeeDelayNotElapsed`; execution emits
+`protocol_fee_executed`.
+
+### `set_escrow_cap`
+
+```rust
+pub fn set_escrow_cap(env: Env, admin: Address, cap: Option<i128>) -> Result<(), Error>
+```
+
+Set or clear the cap on the total value held in escrow, for a staged mainnet
+value ramp.
+
+- **Caller / auth:** `admin`, and `admin` must match the stored admin.
+- **Preconditions:** `Some(cap)` must be positive and at least the current
+  `total_locked`. The cap cannot be lowered below the value already locked; to
+  stop new leases entirely, use `pause`. `None` removes the cap.
+- **State:** sets or removes `EscrowCap`; extends instance TTL.
+- **Effects:** while a cap is set, every lease-creation path rejects a lease
+  whose deposit would push `total_locked` above it with `EscrowCapExceeded`,
+  before any state write or token transfer. Existing leases are unaffected.
+- **Events:** `escrow_cap_set { schema_version, admin, cap }`.
+- **Errors:** `NotInitialized`, `Unauthorized`, `InvalidEscrowCap`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+
+### Escrow total (`total_locked`)
+
+`TotalLocked` (instance storage) is the sum of `locked_deposit` still held in
+escrow. It rises in `create_lease` (and every other creation path) and falls,
+with checked arithmetic, when funds leave escrow: `approve_early_cancel` (and
+its attested variants), `revoke_expired_lease(s)`, `finalize_settlement(s)` and
+`resolve_challenge` (payout + protocol fee + refund). Proposing a settlement
+(`settle_lease*`) leaves it unchanged because the funds stay in escrow during
+the challenge window. At any time it equals the sum of `locked_balance` over all
+leases created since the counter was introduced; leases created before it are
+not counted, and releasing them lowers the counter no further than zero.
 
 ### `propose_upgrade`
 
@@ -570,8 +701,11 @@ Queue a Wasm upgrade behind the mandatory `UPGRADE_DELAY_SECS` (24h) delay.
 - **State:** writes `PendingUpgrade { new_wasm_hash, execute_after }`; a new
   proposal replaces the old one and restarts the delay.
 - **Events:** `upgrade_proposed { schema_version, admin, new_wasm_hash, execute_after }`.
-- **Errors:** `NotInitialized`, `Unauthorized`, `Overflow`.
-- **Notes:** `execute_after` is a ledger timestamp. Consumers can read it with
+- **Errors:** `NotInitialized`, `Unauthorized`, `InvalidWasmHash`, `Overflow`.
+- **Notes:** an all-zero `new_wasm_hash` is rejected with `InvalidWasmHash`
+  before anything is stored or published, because it names no uploaded artifact
+  and would only fail after the 24-hour delay while blocking the pending slot.
+  `execute_after` is a ledger timestamp. Consumers can read it with
   `get_pending_upgrade` and exit before it is reached.
 
 ### `cancel_upgrade`
@@ -730,14 +864,15 @@ active flag, or transfer a lease deposit.
 
 | Pause behavior | Entry points | Token movement while paused | Pause-specific error |
 | --- | --- | --- | --- |
-| Blocked | `register_service`, `set_service_active`, `create_lease`, `create_lease_for` | None; lease creation is rejected before token transfer. | `ContractPaused` (44) |
+| Blocked — new commitments | `register_service`, `create_lease`, `create_lease_with_reference`, `create_lease_for`, `create_lease_for_with_reference` | None; lease creation is rejected before token transfer. | `ContractPaused` (44) |
+| Blocked — service and ownership changes | `set_service_active`, `update_service`, `set_service_attestor`, `set_service_attestors`, `transfer_lease`, `propose_lease_transfer`, `accept_lease_transfer` | None. Pending transfer cancellation remains available. | `ContractPaused` (44) |
 | Emergency control | `pause`, `unpause` | None. | None |
 | Registry and upgrade administration | `init`, `set_token`, `set_protocol_fee`, `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`, `propose_admin`, `cancel_admin_transfer`, `accept_admin` | None. | None |
-| Service changes | `update_service`, `set_service_attestor` | None. | None |
-| Lease requests and records | `set_usage_delegate`, `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `transfer_lease`, `settle_lease`, `settle_lease_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
+| Service changes allowed | `set_service_limits`, `set_usage_delegate`, `retire_service` | None. | None |
+| Lease requests and records allowed | `cancel_lease_transfer`, `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `settle_lease`, `settle_lease_attested`, `settle_lease_threshold_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
 | Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease`, `revoke_expired_leases` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
 | Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
-| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
+| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_protocol_constants`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `preview_settlement`, `preview_early_cancel`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
 
 All unblocked entry points still enforce their ordinary authorization,
 preconditions, schema checks, and errors. In particular, the admin can still
@@ -793,7 +928,7 @@ Publish a new leasable service.
 - **Errors:** `InvalidRate`, `RateTooHigh`, `InvalidEndpointHash`, `Overflow`.
 - **Notes:** the rate bound is enforced where the price is published, not where
   it is spent, so no consumer can ever be quoted a `rate_per_call` whose
-  deposit (`rate × allocated_calls`) is not representable in `i128`. Because
+  deposit (`rate x allocated_calls`) is not representable in `i128`. Because
   `MAX_RATE_PER_CALL` equals `MAX_LEASE_DEPOSIT` and a lease is at least one
   call, a service can also never be listed at a price no lease can fund.
 
@@ -817,10 +952,28 @@ Pause or resume **new** leases for a service.
   without appending to it — the only way to keep a catalogue discoverable without
   registering anything new.
 - **Events:** `service_status_changed { service_id, provider, is_active }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`.
 - **Notes:** existing leases stay valid and settleable. Deactivation only blocks
   `create_lease` for new allotments; existing leases remain governed by their
   original terms.
+
+### `retire_service`
+
+```rust
+pub fn retire_service(env: Env, provider: Address, service_id: u64) -> Result<(), Error>
+```
+
+Permanently stop a service while preserving leases already created for it.
+
+- **Caller / auth:** the provider that owns the service.
+- **State:** marks the service inactive and writes a separate, one-way retirement
+  marker. Existing service and lease storage shapes are unchanged.
+- **Events:** `service_retired { service_id, schema_version, provider }`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
+- **Notes:** repeated calls succeed and emit the event again. Retired services
+  reject activation, configuration updates and new leases; existing leases keep
+  their settlement, challenge, cancellation and refund paths.
 
 ### `update_service`
 
@@ -837,13 +990,14 @@ pub fn update_service(
 Update `rate_per_call` and `endpoint_hash` for an existing service.
 
 - **Caller / auth:** `provider`, and it must own the service.
-- **Preconditions:** `0 < rate_per_call ≤ MAX_RATE_PER_CALL`, schema matches.
+- **Preconditions:** `0 < rate_per_call ≤ MAX_RATE_PER_CALL`, `endpoint_hash` is
+  not all zero, schema matches.
 - **State:** updates `Service(service_id)` and extends its TTL via
   `save_service`.
 - **Events:** `service_rate_updated { schema_version, service_id, provider,
   rate_per_call, endpoint_hash }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidRate`, `RateTooHigh`,
-  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`, `InvalidRate`, `RateTooHigh`,
+  `InvalidEndpointHash`, `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** existing leases keep their original `rate_per_call` and
   `locked_deposit`; only new leases use the updated rate.
 
@@ -867,10 +1021,12 @@ service's leases.
 - **State:** sets or clears `ServiceAttestor(service_id)`.
 - **Events:** `service_attestor_set { schema_version, service_id, provider,
   attestor }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`, `SchemaMigrationRequired`,
-  `SchemaVersionUnsupported`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`,
+  `InvalidAttestorKey`, `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** when `Some(key)` is set, `settle_lease` returns
-  `AttestationRequired` and settlements must use `settle_lease_attested`. Passing
+  `AttestationRequired` and settlements must use `settle_lease_attested`. An
+  all-zero 32-byte key fails with `InvalidAttestorKey` because it cannot verify
+  any Ed25519 signature. Passing
   `None` disables the requirement for every unsettled lease on the service.
 
 ### `set_service_attestors`
@@ -895,7 +1051,7 @@ service.
   `ServiceAttestor(service_id)` when `Some`; removes `ServiceAttestorSet` when
   `None`. Takes effect immediately for all unsettled leases of the service.
 - **Events:** `service_attestors_set { service_id, provider, config }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidAttestorConfig`,
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`, `InvalidAttestorConfig`,
   `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Views:** `get_service_attestor(service_id)` and
   `get_service_attestors(service_id)` return the active single or threshold
@@ -916,6 +1072,82 @@ pub fn get_service_attestors(env: Env, service_id: u64) -> Option<AttestorSet>
 ```
 
 Fetch the M-of-N threshold attestor configuration for `service_id`, if any.
+
+### `set_service_limits`
+
+```rust
+pub fn set_service_limits(
+    env: Env,
+    provider: Address,
+    service_id: u64,
+    max_calls: u32,
+    max_duration_secs: u64,
+) -> Result<(), Error>
+```
+
+Configure or clear per-service maximum calls and duration for new leases.
+
+- **Caller / auth:** `provider` (must own `service_id`).
+- **Events:** `service_limits_set`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`, `DurationTooLong` (when
+  `max_duration_secs > MAX_LEASE_DURATION_SECS`).
+- **Notes:** Stored separately from `Service` under
+  `DataKey::ServiceLimits(service_id)`. Passing `0` leaves a dimension unset;
+  passing `(0, 0)` removes the entry and restores protocol defaults. Enforced
+  identically by `quote_lease`, `create_lease`, and `create_lease_for`
+  (`ServiceLimitExceeded`).
+
+### `get_service_limits`
+
+```rust
+pub fn get_service_limits(env: Env, service_id: u64) -> Result<ServiceLimits, Error>
+```
+
+Read a service's configured lease limits (zeros mean unset / protocol default).
+
+- **Caller / auth:** anyone (pure read).
+- **Errors:** `ServiceNotFound`.
+
+### `set_service_open_lease_limit`
+
+```rust
+pub fn set_service_open_lease_limit(
+    env: Env,
+    provider: Address,
+    service_id: u64,
+    max_open_leases: Option<u32>,
+) -> Result<(), Error>
+```
+
+Set or clear the per-consumer cap on simultaneously unsettled leases for a
+service.
+
+- **Caller / auth:** `provider` (must own `service_id`).
+- **Preconditions:** schema matches; `Some(0)` is rejected with
+  `InvalidOpenLeaseLimit`; pass `None` to clear the cap.
+- **State:** writes or removes
+  `DataKey::ServiceOpenLeaseLimit(service_id)`, stored separately from
+  `Service`.
+- **Events:** `service_open_lease_limit_set { service_id, provider,
+  max_open_leases }`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`,
+  `InvalidOpenLeaseLimit`, `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+- **Notes:** the cap counts unsettled leases per `(service_id, consumer)`.
+  Settling, revoking, cancelling or resolving a lease frees a slot.
+  `create_lease` and `create_lease_for` reject a new lease with
+  `OpenLeaseLimitExceeded` once the consumer holds the limit. The default when
+  unset is no cap, so existing deployments are unchanged.
+
+### `get_service_open_lease_limit`
+
+```rust
+pub fn get_service_open_lease_limit(env: Env, service_id: u64) -> Result<Option<u32>, Error>
+```
+
+Read a service's per-consumer open-lease cap (`None` means no cap).
+
+- **Caller / auth:** anyone (pure read).
+- **Errors:** `ServiceNotFound`.
 
 ---
 
@@ -938,28 +1170,89 @@ Lock a deposit and mint a time-bound lease.
 - **Caller / auth:** `consumer` must authorize.
 - **Trigger:** a developer purchases metered access.
 - **Preconditions:** `requested_calls > 0`, `0 < duration_secs ≤
-  MAX_LEASE_DURATION_SECS`, `rate_per_call × requested_calls ≤
+  MAX_LEASE_DURATION_SECS`, `rate_per_call x requested_calls ≤
   MAX_LEASE_DEPOSIT`, the service exists and `is_active`, and `Token` is
   set.
-- **Effects:** `transfer(consumer → contract, rate_per_call × requested_calls)`,
+- **Effects:** `transfer(consumer → contract, rate_per_call x requested_calls)`,
   all in the escrow token's smallest unit (see
   [Rate units and stroops](#rate-units-and-stroops)).
 - **Returns:** the new `lease_id` (monotonic, starts at `1`).
 - **State:** writes `Lease(lease_id)` with `expires_at = ledger.timestamp() +
   duration_secs` and a TTL covering the term plus grace; increments `LeaseCount`.
 - **Events:** `lease_created { lease_id, service_id, consumer, allocated_calls,
-  expires_at, locked_deposit, rate_per_call }`. `rate_per_call` is a snapshot
+  expires_at, locked_deposit, rate_per_call, reference_hash }` (event schema
+  version 2). `rate_per_call` is a snapshot
   taken at creation, so indexers can interpret `locked_deposit` without reading
   the service at the event's ledger.
 - **Errors:** `InvalidCalls`, `InvalidDuration`, `DurationTooLong`,
-  `ServiceNotFound`, `ServiceInactive`, `InvalidRate`, `TokenNotSet`, `Overflow`,
-  `DepositTooLarge`.
+  `ServiceNotFound`, `ServiceInactive`, `ServiceRetired`, `InvalidRate`,
+  `TokenNotSet`, `Overflow`, `DepositTooLarge`.
+
+`create_lease_with_reference(consumer, service_id, requested_calls,
+duration_secs, reference_hash)` is identical except the consumer-chosen
+32-byte `reference_hash` is stored on the lease, returned by `get_lease`, and
+emitted in `lease_created`, binding the lease to an off-chain invoice or order
+without a separate mapping. All zeroes means no reference — the value plain
+`create_lease` leases and leases stored before the field existed report.
+`create_lease_for_with_reference` is the delegated equivalent. Existing call
+signatures are unchanged.
+
+### `create_lease_for_with_reference`
+
+```rust
+pub fn create_lease_for_with_reference(
+    env: Env,
+    delegate: Address,
+    consumer: Address,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    reference_hash: BytesN<32>,
+) -> Result<u64, Error>
+```
+
+Create a referenced lease for a consumer when the caller is an authorized
+usage delegate. The delegate and consumer both authorize the call; lease
+validation, escrow and reference handling match `create_lease_with_reference`.
+
+### `create_lease_with_reference`
+
+```rust
+pub fn create_lease_with_reference(
+    env: Env,
+    consumer: Address,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    reference_hash: BytesN<32>,
+) -> Result<u64, Error>
+```
+
+Create a lease with a consumer-chosen 32-byte reconciliation reference. It has
+the same authorization and validation rules as `create_lease`; the reference is
+stored on the lease and included in `lease_created`.
 
 The deposit is bounded twice, and the two rejections mean different things.
-`Overflow` says `rate_per_call × requested_calls` does not fit `i128`.
+`Overflow` says `rate_per_call x requested_calls` does not fit `i128`.
 `DepositTooLarge` says it fits and is still more than one lease may lock. The
 bound is checked after the multiplication and before the lease id is allocated
 or the token is called, so a rejected lease moves nothing and consumes no id.
+
+### `create_lease_with_reference` — contract interface
+
+```rust
+pub fn create_lease_with_reference(
+    env: Env,
+    consumer: Address,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    reference_hash: BytesN<32>,
+) -> Result<u64, Error>
+```
+
+Identical to `create_lease` except the consumer-chosen 32-byte
+`reference_hash` is stored on the lease and emitted in `lease_created`.
 
 ### `request_early_cancel`
 
@@ -1038,20 +1331,63 @@ balance immediately.
 - **Caller / auth:** `provider`, and it must own the lease's service.
 - **Preconditions:** a request is pending, the lease is not settled, and
   `verified_calls ≤ allocated_calls`.
-- **Effects:** `payout = rate_per_call × verified_calls`, `refund = rate_per_call
-  × (allocated_calls − verified_calls)`, both checked; `payout + refund` must
+- **Effects:** `payout = rate_per_call x verified_calls`, `refund = rate_per_call
+  x (allocated_calls − verified_calls)`, both checked; `payout + refund` must
   equal `locked_deposit`. Persists `used_calls`, `settled = true`, removes the
   request, then transfers the payout and refund.
 - **Events:** `lease_cancelled { lease_id, provider, consumer, verified_calls,
   payout, refund }`.
-- **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseAlreadySettled`,
-  `CancellationNotRequested`, `InvalidCalls`, `TokenNotSet`, `Overflow`.
+- **Errors:** `LeaseNotFound`, `AttestationRequired`, `Unauthorized`,
+  `LeaseAlreadySettled`, `CancellationNotRequested`, `InvalidCalls`,
+  `TokenNotSet`, `Overflow`.
+- **Attestation:** on a service with a single attestor or an attestor set, this
+  plain path returns `AttestationRequired` before any state change, so a
+  provider cannot bypass attestation by routing the payout through an early
+  cancellation. Use `approve_early_cancel_attested` or
+  `approve_early_cancel_threshold` instead. Services without an attestor are
+  unaffected.
+- **Escrow total:** lowers `total_locked` by `locked_deposit`.
 - **Notes:** there is no rounding: the rate is a per-call integer and the refund
   is the exact value of whole unused calls. Approval is allowed after expiry when
   the request was filed before it. After expiry the consumer may still revoke the
   lease once the 24-hour grace window has elapsed, so whichever path resolves
   first settles the lease and the other is rejected with `LeaseAlreadySettled`.
   The lease cannot be settled or revoked again once approved.
+
+### `approve_early_cancel_attested`
+
+```rust
+pub fn approve_early_cancel_attested(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+    attestation: UsageAttestation,
+) -> Result<(), Error>
+```
+
+Approve an early cancellation on a single-attestor service. The attestation is
+checked exactly as in `settle_lease_attested` (`AttestationStale`,
+`AttestationValidityTooLong`,
+`AttestationMismatch`, `AttestorNotConfigured`, `AttestationRequired` when the
+service uses a threshold set, host signature failure) before any state change;
+every rule of `approve_early_cancel` then applies.
+
+### `approve_early_cancel_threshold`
+
+```rust
+pub fn approve_early_cancel_threshold(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+    attestation: ThresholdUsageAttestation,
+) -> Result<(), Error>
+```
+
+Approve an early cancellation on a threshold-attested service. The attestation
+is checked exactly as in `settle_lease_threshold_attested` before any state
+change; every rule of `approve_early_cancel` then applies.
 
 ### `create_lease_for`
 
@@ -1076,7 +1412,7 @@ employer, a treasury, or a build system paying for a team member).
 - **Trigger:** a sponsor pays for a consumer's access.
 - **Preconditions:** identical to `create_lease` — same service checks, same
   bounds, same escrow math.
-- **Effects:** `transfer(consumer → contract, rate_per_call × requested_calls)`.
+- **Effects:** `transfer(consumer → contract, rate_per_call x requested_calls)`.
   The **consumer's** balance is debited, exactly as in `create_lease`; the
   delegate pays only the transaction fee and holds no claim on the lease.
 - **Returns:** the new `lease_id` (same counter as `create_lease`).
@@ -1089,6 +1425,22 @@ employer, a treasury, or a build system paying for a team member).
 - **Notes:** settlement and revocation are unchanged — the provider settles
   against the lease, and the **consumer** owns the refund path, including for a
   lease they never paid the fee for.
+
+### `create_lease_for_with_reference` — contract interface
+
+```rust
+pub fn create_lease_for_with_reference(
+    env: Env,
+    delegate: Address,
+    consumer: Address,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    reference_hash: BytesN<32>,
+) -> Result<u64, Error>
+```
+
+Delegated equivalent of `create_lease_with_reference`.
 
 ### `set_usage_delegate`
 
@@ -1104,6 +1456,79 @@ Check the service, expiry, settlement and shared quota on every request.
 The view returns `None` for an unusable lease and `LeaseNotFound` for an
 unknown id. See [Sharing access](integration.md#sharing-access).
 
+### `propose_lease_transfer`
+
+```rust
+pub fn propose_lease_transfer(
+    env: Env,
+    consumer: Address,
+    lease_id: u64,
+    new_consumer: Address,
+) -> Result<u64, Error>
+```
+
+Propose a two-step lease transfer and return the ledger timestamp at which the
+proposal expires (`now + LEASE_TRANSFER_WINDOW_SECS`, 7 days).
+
+- **Caller / auth:** the current `consumer` must authorize.
+- **Preconditions:** the lease exists, `lease.consumer == consumer`,
+  `!settled`, and `new_consumer != consumer`.
+- **Effects:** stores `PendingLeaseTransfer(lease_id) { lease_id, from,
+  new_consumer, proposed_at, expires_at }` and extends its TTL. Ownership does
+  **not** move: the lease stays owned and usable by the current consumer until
+  acceptance. A new proposal replaces any previous proposal for the lease and
+  restarts the window.
+- **Events:** `lease_transfer_proposed { lease_id, from, to, expires_at }`.
+- **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseNotTransferable`,
+  `InvalidConsumer`, `Overflow`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
+- **Notes:** only `new_consumer` can accept, before `expires_at`. Settlement or
+  early-cancellation approval clears the pending proposal; revocation marks the
+  lease settled and leaves the proposal inert (`accept_lease_transfer` returns
+  `LeaseNotTransferable`); a direct `transfer_lease` or `cancel_lease_transfer`
+  clears it.
+
+### `cancel_lease_transfer`
+
+```rust
+pub fn cancel_lease_transfer(env: Env, consumer: Address, lease_id: u64) -> Result<(), Error>
+```
+
+Withdraw the pending lease transfer for `lease_id`. The current consumer may
+cancel whether or not the proposal has expired; the lease itself is unchanged.
+
+- **Caller / auth:** the current `consumer` must authorize.
+- **Preconditions:** a transfer proposal is pending for the lease.
+- **Effects:** removes `PendingLeaseTransfer(lease_id)`.
+- **Events:** `lease_transfer_canceled { lease_id, from, to }`.
+- **Errors:** `LeaseNotFound`, `Unauthorized`, `NoPendingLeaseTransfer`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+
+### `accept_lease_transfer`
+
+```rust
+pub fn accept_lease_transfer(env: Env, new_consumer: Address, lease_id: u64) -> Result<(), Error>
+```
+
+Accept a pending lease transfer and become the lease's consumer.
+
+- **Caller / auth:** `new_consumer`, which must be the proposed recipient.
+- **Preconditions:** a proposal is pending, it names `new_consumer` and the
+  current consumer as proposer, the lease is unsettled, and `now < expires_at`.
+- **Effects:** sets `lease.consumer = new_consumer`, clears the pending
+  proposal, any pending early-cancellation request, and any usage delegate,
+  then extends the lease TTL by saving it.
+- **Events:** `lease_transfer_accepted { lease_id, from, to }` (and
+  `usage_delegate_changed` if a delegate was cleared).
+- **Errors:** `LeaseNotFound`, `NoPendingLeaseTransfer`, `Unauthorized`,
+  `LeaseNotTransferable`, `LeaseTransferExpired`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
+- **Notes:** an accepted proposal is consumed, so replaying it fails with
+  `NoPendingLeaseTransfer`. A wrong accepter gets `Unauthorized` and leaves the
+  proposal pending. At or after `expires_at` acceptance fails with
+  `LeaseTransferExpired`; the proposal stays visible until cancelled or
+  replaced.
+
 ### `transfer_lease`
 
 ```rust
@@ -1116,21 +1541,25 @@ pub fn transfer_lease(
 ```
 
 Hand an unsettled lease to another consumer, moving access and the refund path
-together.
+together in one step.
 
 - **Caller / auth:** the current `consumer` must authorize.
 - **Preconditions:** the lease exists, `lease.consumer == consumer`,
   `!settled`, and `new_consumer != consumer`.
 - **Effects:** sets `lease.consumer = new_consumer` and clears any pending
-  early-cancellation request. The provider check, the refund at settlement and
-  the revoke path all read that field, so ownership moves atomically.
+  early-cancellation request and pending transfer proposal. The provider check,
+  the refund at settlement and the revoke path all read that field, so
+  ownership moves atomically.
 - **Events:** `lease_transferred { lease_id, from, to }`.
 - **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseNotTransferable`,
   `InvalidConsumer`.
-- **Notes:** this is a direct assignment; the recipient does not accept or sign.
-  An expired but unsettled lease can be transferred, which moves the refund claim
-  even though access has lapsed. A lease proposed for settlement is already
-  `settled`, so it cannot be transferred during the challenge window.
+- **Notes:** this is a direct assignment and remains available as the immediate
+  alternative to `propose_lease_transfer` / `accept_lease_transfer`; the
+  recipient does not accept or sign, so a mistyped address permanently receives
+  the lease. Prefer the two-step flow. An expired but unsettled lease can be
+  transferred, which moves the refund claim even though access has lapsed. A
+  lease proposed for settlement is already `settled`, so it cannot be
+  transferred during the challenge window.
 
 ### `settle_lease`
 
@@ -1152,7 +1581,7 @@ Propose a settlement and open the consumer challenge window. No funds move yet.
   `verified_calls == allocated_calls`, and the service has no attestor.
 - **Effects:** persists `used_calls` and `settled = true`, then writes a
   `Settlement(lease_id)` entry with `state = Pending`, a gross earned amount of
-  `verified_calls × rate_per_call`, `payout = gross − protocol_fee`,
+  `verified_calls x rate_per_call`, `payout = gross − protocol_fee`,
   `refund = locked_deposit − gross` and
   `challengeable_until = now + CHALLENGE_WINDOW_SECS`. The rate is derived from
   `locked_deposit / allocated_calls`, so a later `update_service` cannot change
@@ -1250,16 +1679,17 @@ Propose a settlement using an Ed25519 usage attestation signed by the service's
 configured attestor.
 
 - **Caller / auth:** `provider`, and it must own the lease's service.
-- **Preconditions:** schema matches; `attestation.valid_until >= now`;
-  `attestation` names `lease_id`, `service_id` and `verified_calls`;
+- **Preconditions:** schema matches; `now <= attestation.valid_until <= now +
+  MAX_ATTESTATION_VALIDITY_SECS`; `attestation` names `lease_id`, `service_id`
+  and `verified_calls`;
   `ServiceAttestor(service_id)` is configured; `ed25519_verify` succeeds over
   `usage_attestation_message`; and all `settle_lease` preconditions hold.
 - **Effects:** identical to `settle_lease` — writes `Settlement(lease_id)` and
   opens the 24-hour challenge window without moving funds yet.
 - **Events:** `lease_settlement_proposed { schema_version, lease_id, provider,
   verified_calls, payout, refund, challengeable_until }`.
-- **Errors:** `LeaseNotFound`, `AttestationStale`, `AttestationMismatch`,
-  `AttestorNotConfigured`, `LeaseAlreadySettled`, `InvalidCalls`, `Unauthorized`,
+- **Errors:** `LeaseNotFound`, `AttestationStale`, `AttestationValidityTooLong`,
+  `AttestationMismatch`, `AttestorNotConfigured`, `LeaseAlreadySettled`, `InvalidCalls`, `Unauthorized`,
   `LeaseNotSettleable`, `Overflow`, `FeeTooHigh`, `FeeRecipientNotSet`,
   `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** an invalid Ed25519 signature aborts inside the Soroban host crypto
@@ -1281,8 +1711,9 @@ Propose a settlement using at least `M` distinct valid Ed25519 signatures from
 the service's registered `AttestorSet`.
 
 - **Caller / auth:** `provider`, and it must own the lease's service.
-- **Preconditions:** `now <= attestation.valid_until`, `attestation` matches
-  `lease_id`, `service_id`, and `verified_calls`, the service has an
+- **Preconditions:** `now <= attestation.valid_until <= now +
+  MAX_ATTESTATION_VALIDITY_SECS`, `attestation` matches `lease_id`,
+  `service_id`, and `verified_calls`, the service has an
   `AttestorSet`, at least `threshold` distinct signatures from `attestors` are
   present in strictly ascending lexicographical order by `signer`, and every
   Ed25519 signature verifies over `usage_attestation_message`.
@@ -1290,10 +1721,19 @@ the service's registered `AttestorSet`.
   as `settle_lease`.
 - **Events:** `lease_settlement_proposed { lease_id, provider, verified_calls,
   payout, refund, challengeable_until }`.
-- **Errors:** `AttestationStale`, `AttestationMismatch`,
-  `AttestorNotConfigured`, `InsufficientAttestations`,
+- **Errors:** `AttestationStale`, `AttestationValidityTooLong`,
+  `AttestationMismatch`, `AttestorNotConfigured`, `InsufficientAttestations`,
   `DuplicateAttestorSignature`, `UnknownAttestor`, `InvalidAttestorOrder`,
   `InvalidAttestorConfig`, plus the `settle_lease` settlement errors.
+
+### `finalize_settlements` — batch interface
+
+```rust
+pub fn finalize_settlements(env: Env, lease_ids: Vec<u64>) -> Result<(), Error>
+```
+
+Release 1 to `MAX_FINALIZE_BATCH` pending proposals atomically. See
+`finalize_settlement` for the per-lease effects.
 
 ### `finalize_settlement`
 
@@ -1321,6 +1761,25 @@ Release a pending proposal once its challenge window has closed.
   so an overflow in the running totals aborts before any funds move. A token that
   does not debit and credit the exact amount makes the whole call revert with
   `InvalidTokenBehavior`.
+
+`finalize_settlements(lease_ids)` is the bounded batch form for keepers: 1 to
+5 distinct lease ids (`MAX_FINALIZE_BATCH`), permissionless. Every lease is
+validated first — settlement exists, still pending, unchallenged, challenge
+window closed — before any token transfer, so the batch is all-or-nothing and
+one invalid id rejects the whole call with no funds moved. Empty or oversized
+batches return `InvalidBatchSize`; duplicates return `DuplicateLeaseId`. Each
+finalized lease emits its own `lease_settled` event, in batch order.
+
+### `finalize_settlements`
+
+```rust
+pub fn finalize_settlements(env: Env, lease_ids: Vec<u64>) -> Result<(), Error>
+```
+
+Finalize 1 to `MAX_FINALIZE_BATCH` distinct pending settlements atomically.
+Every lease is validated before transfers begin; failures leave the entire batch
+unchanged. The call is permissionless and emits one `lease_settled` event per
+finalized lease.
 
 ### `challenge_settlement`
 
@@ -1462,6 +1921,19 @@ Extend a service entry to `LEDGER_BUMP_EXTEND` ledgers.
 - **Notes:** `create_lease` extends the service it leases from, so an actively
   used service does not need this. It exists for a published-but-idle service.
 
+### `bump_services`
+
+```rust
+pub fn bump_services(env: Env, service_ids: Vec<u64>) -> Result<(), Error>
+```
+
+Extend the storage entries of 1 to `MAX_BUMP_BATCH` (20) distinct registered
+services atomically.
+
+- **Caller / auth:** anyone (permissionless).
+- **Errors:** `InvalidBatchSize` (empty or `> 20`), `DuplicateServiceId`,
+  `ServiceNotFound` — all validated before any TTL extension occurs.
+
 ### `bump_lease`
 
 ```rust
@@ -1566,8 +2038,11 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | --- | --- | --- |
 | `get_admin` | `(env) -> Result<Address, Error>` | stored admin, else `NotInitialized` |
 | `get_pending_admin` | `(env) -> Option<PendingAdminTransfer>` | pending hand-over, including an expired one, else `None` |
+| `get_pending_lease_transfer` | `(env, lease_id: u64) -> Option<PendingLeaseTransfer>` | pending lease transfer, including an expired one, else `None` |
 | `get_token` | `(env) -> Result<Address, Error>` | escrow token, else `TokenNotSet` |
 | `get_protocol_fee` | `(env) -> (u32, Option<Address>)` | configured fee in basis points and its recipient; absent configuration reads `(0, None)` |
+| `get_pending_protocol_fee` | `(env) -> Option<PendingProtocolFee>` | pending protocol fee change, including an expired one, else `None` |
+| `get_protocol_constants` | `(env) -> ProtocolConstants` | all public timing, bound and fee constants compiled into the running Wasm |
 | `get_pending_upgrade` | `(env) -> Option<PendingUpgrade>` | queued hash and execution ledger, if any |
 | `version` | `(env) -> String` | version embedded by `contractmeta!` |
 | `schema_version` | `(env) -> Result<u32, Error>` | storage schema of the stored data (`0` = pre-versioning), else `NotInitialized` |
@@ -1576,9 +2051,13 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `lease_count` | `(env) -> u64` | total leases ever created |
 | `get_service` | `(env, service_id: u64) -> Result<Service, Error>` | the `Service`, else `ServiceNotFound` |
 | `services_for_provider` | `(env, provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | one bounded page of the provider's service ids, else `InvalidLimit` |
+| `is_service_retired` | `(env, service_id: u64) -> Result<bool, Error>` | permanent retirement state, else `ServiceNotFound` |
+| `leases_for_consumer` | `(env, consumer: Address, after: u32, limit: u32) -> Result<ConsumerLeasePage, Error>` | current lease ids in ascending order; transfer-stale ids are skipped; else `InvalidLimit` |
 | `get_lease` | `(env, lease_id: u64) -> Result<Lease, Error>` | the `Lease`, else `LeaseNotFound` |
 | `get_lease_bundle` | `(env, lease_id: u64) -> Result<LeaseBundle, Error>` | lease, status, remaining calls, locked balance and optional settlement; else `LeaseNotFound` |
 | `quote_lease` | `(env, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | the `locked_deposit` and `expires_at` `create_lease` would produce |
+| `preview_settlement` | `(env, lease_id: u64, verified_calls: u32) -> Result<SettlementPreview, Error>` | the earned, fee, payout, refund and `challengeable_until` `settle_lease` would propose |
+| `preview_early_cancel` | `(env, lease_id: u64, verified_calls: u32) -> Result<EarlyCancelPreview, Error>` | the payout and refund `approve_early_cancel` would release |
 | `lease_status` | `(env, lease_id: u64) -> Result<LeaseStatus, Error>` | derived status at current ledger time |
 | `remaining_calls` | `(env, lease_id: u64) -> Result<u32, Error>` | calls left; `0` once settled **or** expired |
 | `provider_stats` | `(env, provider: Address) -> ProviderStats` | lifetime settled calls and net payout across the provider's services |
@@ -1588,6 +2067,8 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; stays at `locked_deposit` while a settlement is pending or challenged; `0` once finalized or revoked |
 | `get_settlement` | `(env, lease_id: u64) -> Result<Settlement, Error>` | the `Settlement`, else `SettlementNotFound` |
 | `is_paused` | `(env) -> bool` | `true` while admin emergency pause blocks new commitments; absent flag reads `false` |
+| `total_locked` | `(env) -> i128` | total value held in escrow for leases; never extends a TTL |
+| `get_escrow_cap` | `(env) -> (Option<i128>, i128)` | configured escrow cap (`None` when uncapped) and the current `total_locked` |
 | `service_stats` | `(env, service_id: u64) -> Result<ServiceStats, Error>` | cumulative settled leases / calls / payout, else `ServiceNotFound` |
 | `get_usage_delegate` | `(env, lease_id: u64) -> Result<Option<Address>, Error>` | current presenter, if any |
 | `get_challenged_leases` | `(env, after: u64, limit: u32) -> Result<ChallengePage, Error>` | open challenges in ascending order |
@@ -1614,8 +2095,10 @@ Start both views at zero with a limit from 1 to 100. Stop only at `done`.
 | --- | --- | --- |
 | `get_admin` | `Admin` (instance) | no |
 | `get_pending_admin` | `PendingAdmin` (instance) | no |
+| `get_pending_lease_transfer` | `PendingLeaseTransfer(u64)` (persistent) | no |
 | `get_token` | `Token` (instance) | no |
 | `get_protocol_fee` | `ProtocolFeeBps`, `FeeRecipient` (instance) | no |
+| `get_protocol_constants` | none (compiled constants) | no |
 | `get_pending_upgrade` | `PendingUpgrade` (instance) | no |
 | `version` | contract metadata only | no |
 | `schema_version` | `SchemaVersion` (instance) | no |
@@ -1631,6 +2114,8 @@ Start both views at zero with a limit from 1 to 100. Stop only at `done`.
 | `get_lease` | `Lease(u64)` (persistent) | no |
 | `get_leases` | `Lease(u64)` entries in range | no |
 | `quote_lease` | `Service(u64)`, `Token` | no |
+| `preview_settlement` | `Lease(u64)`, `Service(u64)`, protocol fee (instance) | no |
+| `preview_early_cancel` | `Lease(u64)`, `Service(u64)` | no |
 | `lease_status` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
 | `remaining_calls` | `Lease(u64)` | no |
 | `locked_balance` | `Lease(u64)`, and `Settlement(u64)` plus `SettlementFee(u64)` when settled | no |
@@ -1654,6 +2139,17 @@ rejects a settled lease with `LeaseAlreadySettled` (7).
 > ledger time, so it drifts by one ledger per close, and the registry never reads
 > the consumer's balance, so a quote you can read is not a quote you can afford.
 >
+> `preview_settlement` and `preview_early_cancel` run the same split
+> arithmetic and validation as `settle_lease` and `approve_early_cancel`
+> (shared code, not a reimplementation), so the amounts match the proposal
+> or `LeaseCancelled` event for the same inputs. Neither requires auth or
+> extends a TTL. A settlement preview does not enforce a service's
+> attestation requirement — the split is the same either way, but actually
+> settling still needs the attested entry point — and an early-cancel
+> preview does not require a pending cancellation request, since seeing the
+> split is what the request decision is based on. `challengeable_until` is
+> derived from the current ledger time and drifts as the ledger advances.
+>
 > `services_for_provider` walks a per-provider index of service ids, oldest
 > first. `limit` must be in `1..=MAX_PAGE_SIZE` (`100`); each entry consumed
 > costs a ledger read, which is why an unbounded page is an error rather than a
@@ -1665,6 +2161,11 @@ rejects a settled lease with `LeaseAlreadySettled` (7).
 > `next == 0` and `done == true`, not an error. This is a pure read: it extends no
 > TTL at all, neither the listed `Service` records nor the provider's own index
 > entry — see [protocol.md](protocol.md#the-provider-index).
+
+`get_protocol_constants` returns the public timing, bound and fee constants
+compiled into the running Wasm as a `ProtocolConstants` struct, so integrators
+read the live values instead of hardcoding numbers from documentation. It
+reads no storage and extends no TTL.
 
 `get_lease_bundle` reads one lease and returns a `LeaseBundle` struct:
 `lease`, `status`, `remaining_calls`, `locked_balance`, and `settlement`.
@@ -1699,7 +2200,7 @@ reused, so a page is a window over `1..=service_count` (or `1..=lease_count`):
 Events are part of the ABI. Each event name is a `Symbol` topic, followed by the
 `#[topic]` fields; the payload is a map keyed by field name.
 
-Every payload carries `schema_version` (`EVENT_SCHEMA_VERSION`, currently `1`) as
+Every payload carries `schema_version` (`EVENT_SCHEMA_VERSION`, currently `2`) as
 its first map key. Topics are frozen: a version is never added as a topic,
 because topics are positional and indexers filter on them.
 
@@ -1709,13 +2210,21 @@ because topics are positional and indexers filter on them.
 | `registry_initialized` | — | `schema_version`, `admin` |
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
 | `protocol_fee_set` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
+| `protocol_fee_proposed` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient`, `execute_after` |
+| `protocol_fee_canceled` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
+| `protocol_fee_executed` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
+| `escrow_cap_set` | — | `schema_version`, `admin`, `cap` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
+| `service_retired` | `service_id` | `schema_version`, `provider` |
 | `service_rate_updated` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_attestor_set` | `service_id` | `schema_version`, `provider`, `attestor` |
 | `service_attestors_set` | `service_id` | `schema_version`, `provider`, `config` |
-| `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call` |
+| `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call`, `reference_hash` |
 | `lease_transferred` | `lease_id` | `schema_version`, `from`, `to` |
+| `lease_transfer_proposed` | `lease_id` | `schema_version`, `from`, `to`, `expires_at` |
+| `lease_transfer_canceled` | `lease_id` | `schema_version`, `from`, `to` |
+| `lease_transfer_accepted` | `lease_id` | `schema_version`, `from`, `to` |
 | `lease_settlement_proposed` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
 | `lease_challenged` | `lease_id` | `schema_version`, `consumer`, `evidence_hash` |
 | `lease_challenge_cancelled` | `lease_id` | `schema_version`, `consumer` |
@@ -1732,6 +2241,8 @@ because topics are positional and indexers filter on them.
 | `emergency_paused` | — | `schema_version`, `admin` |
 | `emergency_unpaused` | — | `schema_version`, `admin` |
 | `usage_delegate_changed` | `lease_id` | `schema_version`, `consumer`, `delegate` |
+| `service_limits_set` | `service_id` | `schema_version`, `provider`, `max_calls`, `max_duration_secs` |
+| `service_open_lease_limit_set` | `service_id` | `schema_version`, `provider`, `max_open_leases` |
 <!-- END ABI_EVENTS -->
 
 Additional lifecycle events emitted by `contracts/registry/src/events.rs` (not yet
@@ -1795,6 +2306,44 @@ pub struct LeaseQuote {
     pub expires_at: u64,
 }
 
+/// Returned by `preview_settlement`; the split `settle_lease` would propose.
+pub struct SettlementPreview {
+    pub lease_id: u64,
+    pub verified_calls: u32,
+    pub earned: i128,          // locked rate * verified_calls
+    pub protocol_fee: i128,    // withheld from `earned`
+    pub payout: i128,          // earned - protocol_fee, to the provider
+    pub refund: i128,          // locked_deposit - earned, to the consumer
+    pub challengeable_until: u64,
+}
+
+/// Returned by `preview_early_cancel`; the split approval would release.
+pub struct EarlyCancelPreview {
+    pub lease_id: u64,
+    pub verified_calls: u32,
+    pub payout: i128,          // served calls, to the provider
+    pub refund: i128,          // unused calls, to the consumer
+}
+
+/// Returned by `get_protocol_constants`; every public timing, bound and fee
+/// constant compiled into the running Wasm.
+pub struct ProtocolConstants {
+    pub settle_grace_period_secs: u64,
+    pub challenge_window_secs: u64,
+    pub upgrade_delay_secs: u64,
+    pub admin_transfer_window_secs: u64,
+    pub max_lease_duration_secs: u64,
+    pub max_lease_deposit: i128,
+    pub max_rate_per_call: i128,
+    pub max_protocol_fee_bps: u32,
+    pub basis_points_denominator: u32,
+    pub max_page_size: u32,
+    pub max_revoke_batch: u32,
+    pub max_bump_batch: u32,
+    pub max_finalize_batch: u32,
+    pub max_attestor_set_size: u32,
+}
+
 /// Returned by `services_for_provider`.
 pub struct ProviderServicePage {
     pub service_ids: Vec<u64>,
@@ -1844,6 +2393,14 @@ pub struct PendingAdminTransfer {
     pub expires_at: u64,
 }
 
+pub struct PendingLeaseTransfer {
+    pub lease_id: u64,
+    pub from: Address,
+    pub new_consumer: Address,
+    pub proposed_at: u64,
+    pub expires_at: u64,
+}
+
 pub struct AttestorSet {
     pub attestors: Vec<BytesN<32>>,
     pub threshold: u32,
@@ -1881,20 +2438,30 @@ next write stores the current shape.
 
 `usage_attestation_message` returns the exact bytes an attestor signs with
 Ed25519 (no pre-hashing). `ATTESTATION_MESSAGE_LEN` is
-`ATTESTATION_DOMAIN.len() + 8 + 8 + 4 + 8 = 57`:
+`ATTESTATION_DOMAIN.len() + 32 + 8 + 8 + 4 + 8 = 89`:
 
 ```text
-b"keylease/usage-attestation/v1" || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)
+b"keylease/usage-attestation/v2" || contract_id (32 bytes) || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)
 ```
+
+`contract_id` is the 32-byte id of the registry contract the attestation is
+for — the payload of its `C...` strkey (strkey-decode it and drop the version
+byte and checksum). The contract verifies against
+`env.current_contract_address()`, so a signature for one deployment is rejected
+by any other deployment that uses the same attestor key. The domain moved from
+`v1` to `v2` with this change; `v1` signatures are no longer accepted.
 
 Every integer is fixed-width big-endian: zero and maximum-width values keep the
 same length and position.
 
-Pinned vector for `lease_id = 1`, `service_id = 0x0102030405060708`,
+Pinned vector for contract
+`CDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBKN4` (id `c0` × 32),
+`lease_id = 1`, `service_id = 0x0102030405060708`,
 `verified_calls = 0x0a0b0c0d` and `valid_until = 0x1112131415161718`:
 
 ```text
-keylease/usage-attestation/v1   29 bytes of ASCII domain separator
+keylease/usage-attestation/v2   29 bytes of ASCII domain separator
+c0 c0 … c0                      contract_id     (32 bytes)
 00 00 00 00 00 00 00 01         lease_id        (u64, big-endian)
 01 02 03 04 05 06 07 08         service_id      (u64, big-endian)
 0a 0b 0c 0d                     verified_calls  (u32, big-endian)
@@ -1902,7 +2469,7 @@ keylease/usage-attestation/v1   29 bytes of ASCII domain separator
 ```
 
 The test `test_usage_attestation_message_matches_documented_canonical_vector`
-pins these 57 bytes.
+pins these 89 bytes.
 
 ## Storage layout
 
@@ -1936,6 +2503,8 @@ pub enum DataKey {
     ServiceAttestorSet(u64),   // persistent: optional M-of-N threshold attestor set
     UsageDelegate(u64),        // persistent: presenter, lease TTL at grant
     Challenges(u32, u64),      // persistent: bitmap level and prefix, settlement TTL on write
+    ServiceLimits(u64),        // persistent: per-service lease limits
+    PendingLeaseTransfer(u64), // persistent: proposed two-step lease transfer
 }
 ```
 
@@ -2102,7 +2671,7 @@ table together.
 | 16 | `DurationTooLong` | Lease duration exceeds `MAX_LEASE_DURATION_SECS`, so its storage entry could not be kept alive for the whole term. |
 | 17 | `DepositTooLarge` | Deposit exceeds `MAX_LEASE_DEPOSIT`. |
 | 18 | `AttestorNotConfigured` | The service has no attestor configured, so `settle_lease_attested` is the wrong entry point for it. |
-| 19 | `AttestationRequired` | The service requires an attestation, and plain `settle_lease` cannot supply one. |
+| 19 | `AttestationRequired` | The service requires an attestation, and plain `settle_lease` or `approve_early_cancel` cannot supply one. |
 | 20 | `AttestationMismatch` | The attestation is for a different lease, service or call count than the settlement it is presented with. |
 | 21 | `AttestationStale` | The attestation's `valid_until` has already passed. |
 | 22 | `NoPendingUpgrade` | There is no pending upgrade to execute or cancel. |
@@ -2126,7 +2695,7 @@ table together.
 | 40 | `NoPendingAdminTransfer` | No admin transfer is pending, so there is nothing to accept or cancel. |
 | 41 | `AdminTransferExpired` | The pending admin transfer is past its `expires_at` and can no longer be accepted. |
 | 42 | `InvalidAdmin` | The proposed admin is the current admin; a transfer must change hands. |
-| 43 | `InvalidEndpointHash` | `register_service` was called with an all-zero `endpoint_hash`, which commits to nothing and is treated as a placeholder. |
+| 43 | `InvalidEndpointHash` | `register_service` or `update_service` was called with an all-zero `endpoint_hash`, which commits to nothing and is treated as a placeholder. |
 | 44 | `ContractPaused` | The contract is currently paused by admin emergency action. |
 | 45 | `InvalidTokenBehavior` | A token transfer did not debit and credit the requested amount exactly. |
 | 46 | `FeeTooHigh` | The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`. |
@@ -2137,7 +2706,7 @@ table together.
 | 51 | `DuplicateAttestorSignature` | More than one signature from the same attestor key was supplied. |
 | 52 | `UnknownAttestor` | A signature's signer public key is not in the service's attestor set. |
 | 53 | `InvalidAttestorOrder` | Signatures are not in strictly ascending lexicographical order by signer. |
-| 54 | `InvalidBatchSize` | No lease ids supplied or more than MAX_REVOKE_BATCH. |
+| 54 | `InvalidBatchSize` | No ids supplied or batch exceeds its maximum allowed size. |
 | 55 | `DuplicateLeaseId` | A refund batch contains a repeated id. |
 | 56 | `CancellationExpired` | A pending early-cancellation request has passed its validity window. |
 <!-- END ABI_ERRORS -->

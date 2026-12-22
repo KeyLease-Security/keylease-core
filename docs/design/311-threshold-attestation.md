@@ -1,9 +1,6 @@
 # Design note — M-of-N threshold attestation for services (#311)
 
-> **Status:** Proposed — **awaiting maintainer approval**. Per
-> [CONTRIBUTING](https://github.com/KeyLease-Security/keylease-core/blob/main/CONTRIBUTING.md),
-> a maintainer must approve this design; the accompanying PR implements it so
-> the review can happen against working code and tests.
+> **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 >
 > **Issue:** [#311 — Support M-of-N threshold attestation for services](https://github.com/KeyLease-Security/keylease-core/issues/311)
 > **Touches:** `contracts/registry/src/lib.rs`, `types.rs`, `storage.rs`,
@@ -104,7 +101,8 @@ Threshold attestations reuse the canonical domain-separated message produced by
 `usage_attestation_message` (`contracts/registry/src/lib.rs`):
 
 ```text
-b"keylease/usage-attestation/v1"
+b"keylease/usage-attestation/v2"
+  || contract_id (32 bytes, the registry's contract id)
   || lease_id (u64, big-endian)
   || service_id (u64, big-endian)
   || verified_calls (u32, big-endian)
@@ -113,16 +111,15 @@ b"keylease/usage-attestation/v1"
 
 Every attestor in the quorum signs the exact same `usage_attestation_message`
 bytes directly with Ed25519 (no pre-hashing, matching Soroban's
-`env.crypto().ed25519_verify`). Reusing the `v1` message format lets existing
+`env.crypto().ed25519_verify`). Reusing the single-attestor message format lets existing
 attestor services participate in M-of-N quorums without changing their signing
 protocol, while binding every signature to the exact `lease_id`, `service_id`,
 `verified_calls`, and `valid_until`.
 
-*Trust note on cross-deployment replay:* `usage_attestation_message` (`v1`)
-does not encode the registry contract address or network passphrase. Operators
-must use distinct Ed25519 attestor keypairs across deployments/networks so a
-signature issued for Testnet cannot collide with a Mainnet service sharing the
-same `(service_id, lease_id)`.
+*Cross-deployment replay:* since `v2` the message binds the registry contract
+id, so a signature issued for one deployment is rejected by every other one,
+even when they share an attestor key and `(service_id, lease_id)`. Distinct
+keys per network remain good practice.
 
 ### Signature ordering rules
 

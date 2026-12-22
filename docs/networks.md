@@ -44,10 +44,11 @@ Custom SEP-41 tokens can be configured with `set_token`; the derive command
 above is only for the native asset. Choose a token with truthful, stable
 `balance` results and exact sender debits and recipient credits. Fee-on-transfer
 and rebasing tokens are unsupported: each non-exact deposit, payout, or refund
-is rejected and the transaction rolls back. `set_token` does not probe token
-behavior, so administrators must verify compatibility before configuration.
-The admin must call `set_token` before any lease can be created (`TokenNotSet`
-otherwise).
+is rejected and the transaction rolls back. `set_token` calls a read-only
+`balance(registry)` probe and rejects an address that does not answer its token
+interface, but that probe cannot prove transfer behavior; administrators must
+still verify exact transfer semantics before configuration. The admin must call
+`set_token` before any lease can be created (`TokenNotSet` otherwise).
 
 ## Native SAC vs. Custom SEP-41 Token
 
