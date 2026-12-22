@@ -118,8 +118,6 @@ pub enum Error {
     InvalidTokenBehavior = 45,
     /// The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`.
     FeeTooHigh = 46,
-    /// A pending early-cancellation request has passed its validity window.
-    CancellationExpired = 54,
     /// A non-zero protocol fee requires a configured recipient.
     FeeRecipientNotSet = 47,
     /// The registry itself cannot receive protocol fees.
@@ -140,4 +138,6 @@ pub enum Error {
     InvalidBatchSize = 54,
     /// A refund batch contains a repeated id.
     DuplicateLeaseId = 55,
+    /// A pending early-cancellation request has passed its validity window.
+    CancellationExpired = 56,
 }

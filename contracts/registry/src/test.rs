@@ -6675,7 +6675,7 @@ fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 55] = [
+const ERROR_ABI: [(u32, Error); 56] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -6731,6 +6731,7 @@ const ERROR_ABI: [(u32, Error); 55] = [
     (53, Error::InvalidAttestorOrder),
     (54, Error::InvalidBatchSize),
     (55, Error::DuplicateLeaseId),
+    (56, Error::CancellationExpired),
 ];
 
 #[test]
@@ -7298,10 +7299,10 @@ fn assert_state_changes_stopped(env: &Env, ctx: &Ctx, service_id: u64, lease_id:
 /// must move with it.
 #[test]
 fn test_schema_version_is_pinned_in_code_and_metadata() {
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
     let lib = include_str!("lib.rs");
     assert!(
-        lib.contains(r#"contractmeta!(key = "storageSchemaVersion", val = "1");"#),
+        lib.contains(r#"contractmeta!(key = "storageSchemaVersion", val = "2");"#),
         "storageSchemaVersion metadata drifted from SCHEMA_VERSION"
     );
 }
@@ -7465,6 +7466,7 @@ fn test_migration_without_a_path_is_rejected() {
     let env = Env::default();
     // Every version below SCHEMA_VERSION has a step; anything else does not.
     assert_eq!(storage::migrate_step(&env, LEGACY_SCHEMA_VERSION), Ok(()));
+    assert_eq!(storage::migrate_step(&env, 1), Ok(()));
     assert_eq!(
         storage::migrate_step(&env, SCHEMA_VERSION),
         Err(Error::SchemaVersionUnsupported)

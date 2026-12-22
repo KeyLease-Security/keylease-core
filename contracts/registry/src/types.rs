@@ -403,7 +403,8 @@ pub struct PartialSettlement {
 pub struct SettlementPage {
     /// Pending, challenge-free settlements whose window has closed.
     pub settlements: Vec<Settlement>,
-    /// Lowest lease id this call did not read; pass back as `start`.
+    /// Index into the pending-settlement list this call did not read; pass back
+    /// as `start`.
     pub next_start: u64,
     /// True once the settlement id index has been exhausted.
     pub done: bool,
@@ -422,6 +423,7 @@ pub struct ProviderStats {
 }
 
 impl ProviderStats {
+    /// The zero totals for a provider with no recorded settlements.
     pub const fn zero() -> Self {
         ProviderStats {
             settled_leases: 0,

@@ -121,9 +121,10 @@ pub use crate::events::{
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage, Lease,
-    LeaseBundle, LeasePage, LeaseQuote, LeaseStatus, PendingAdminTransfer, PendingUpgrade,
-    ProviderServicePage, Service, ServicePage, ServiceStats, Settlement, SettlementFee,
-    SettlementState, ThresholdUsageAttestation, UsageAttestation,
+    LeaseBundle, LeasePage, LeaseQuote, LeaseStatus, PartialSettlement, PendingAdminTransfer,
+    PendingUpgrade, ProviderServicePage, ProviderStats, Service, ServicePage, ServiceStats,
+    Settlement, SettlementFee, SettlementPage, SettlementState, ThresholdUsageAttestation,
+    UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -135,7 +136,7 @@ soroban_sdk::contractmeta!(key = "eventSchemaVersion", val = "1");
 // The storage schema this Wasm reads and writes (`storage::SCHEMA_VERSION`),
 // readable before the Wasm is installed, so a reviewer can tell from the
 // uploaded artifact whether an upgrade will need `migrate`.
-soroban_sdk::contractmeta!(key = "storageSchemaVersion", val = "1");
+soroban_sdk::contractmeta!(key = "storageSchemaVersion", val = "2");
 soroban_sdk::contractmeta!(
     key = "description",
     val = "Time-bound micro-leases for API/RPC access, escrowed with SEP-41 tokens on Stellar."
@@ -148,6 +149,9 @@ soroban_sdk::contractmeta!(
 /// Grace period after lease expiry during which the provider may still settle.
 /// After this window elapses, the consumer may reclaim the full deposit.
 pub const SETTLE_GRACE_PERIOD_SECS: u64 = 24 * 60 * 60;
+
+/// How long an early-cancellation request remains valid after it is filed.
+pub const CANCEL_REQUEST_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Mandatory wait between proposing and executing a Wasm upgrade.
 ///
@@ -1363,24 +1367,11 @@ impl KeyLeaseRegistry {
         Self::_settle_lease_body(env, provider, lease, verified_calls)
     }
 
-    /// Settle a lease using a signed usage attestation. Requires provider auth.
+    /// Pay a provider for an additional, cumulative usage slice without closing
+    /// the lease or its remaining allotment.
     ///
-    /// The attestation must be signed by the service's registered attestor over
-    /// [`usage_attestation_message`], and it must name this lease, this service
-    /// and this exact `verified_calls` (`AttestationMismatch`, `AttestationStale`
-    /// otherwise). Verification happens before any state changes or token
-    /// transfers, so a rejected attestation costs the caller nothing but the fee.
-    ///
-    /// Every non-attestation rule of [`KeyLeaseRegistry::settle_lease`] still applies: the
-    /// lease must be settleable, the caller must own the service, and the lease
-    /// can only be settled once. A service with no attestor configured is
-    /// rejected with `AttestorNotConfigured` rather than treated as
-    /// attested — there would be no key to check the signature against.
-    /// Pay a provider for an additional, cumulative usage slice while keeping
-    /// the lease active and the remaining allotment usable.
-    ///
-    /// `verified_calls` is cumulative for the lease. Only the newly reported
-    /// calls are paid, and a repeated call with the same count returns no funds.
+    /// `verified_calls` is cumulative for the lease and must be greater than
+    /// the previously reported count. Only the newly reported calls are paid.
     pub fn settle_lease_partial(
         env: Env,
         provider: Address,
@@ -1409,6 +1400,10 @@ impl KeyLeaseRegistry {
     }
 
     /// Attested cumulative partial settlement.
+    ///
+    /// The attestation binds the lease, service, cumulative call count and
+    /// validity window. Only calls reported since the prior partial settlement
+    /// are paid.
     pub fn settle_lease_partial_attested(
         env: Env,
         provider: Address,
@@ -1424,6 +1419,9 @@ impl KeyLeaseRegistry {
     }
 
     /// Threshold-attested cumulative partial settlement.
+    ///
+    /// The attestation must meet the configured threshold for the service.
+    /// Only calls reported since the prior partial settlement are paid.
     pub fn partial_settle_threshold(
         env: Env,
         provider: Address,
@@ -1438,6 +1436,19 @@ impl KeyLeaseRegistry {
         Self::_settle_lease_partial_body(env, provider, lease, verified_calls)
     }
 
+    /// Settle a lease using a signed usage attestation. Requires provider auth.
+    ///
+    /// The attestation must be signed by the service's registered attestor over
+    /// [`usage_attestation_message`], and it must name this lease, this service
+    /// and this exact `verified_calls` (`AttestationMismatch`, `AttestationStale`
+    /// otherwise). Verification happens before any state changes or token
+    /// transfers, so a rejected attestation costs the caller nothing but the fee.
+    ///
+    /// Every non-attestation rule of [`KeyLeaseRegistry::settle_lease`] still
+    /// applies: the lease must be settleable, the caller must own the service,
+    /// and the lease can only be settled once. A service with no attestor
+    /// configured is rejected with `AttestorNotConfigured` rather than treated
+    /// as attested — there would be no key to check the signature against.
     pub fn settle_lease_attested(
         env: Env,
         provider: Address,

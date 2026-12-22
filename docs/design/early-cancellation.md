@@ -150,6 +150,7 @@ carries no funds and is harmless.
 | 25 | `CancellationNotRequested` | no pending request |
 | 26 | `CancellationAlreadyRequested` | a request is already pending |
 | 27 | `LeaseExpired` | early cancellation is only for active leases |
+| 56 | `CancellationExpired` | the request validity window has elapsed |
 
 ## Safety analysis
 

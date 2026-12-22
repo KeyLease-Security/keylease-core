@@ -37,7 +37,7 @@ same effect in reverse.
 
 ### Version record
 
-- `storage::SCHEMA_VERSION: u32 = 1` is the layout this Wasm reads and writes.
+- `storage::SCHEMA_VERSION: u32 = 2` is the layout this Wasm reads and writes.
   It is mirrored in the `storageSchemaVersion` `contractmeta!` entry, so a
   reviewer can read it from the uploaded artifact *before* installing it. A test
   fails if the two diverge.
@@ -76,7 +76,9 @@ version is newer, it returns `SchemaVersionUnsupported`. Otherwise it applies
 stamp, extends the instance TTL and emits
 `schema_migrated { admin, from_version, to_version }`, all in one transaction.
 `migrate_step` is a `match` on the source version. A version with no arm has no
-path and is rejected. Today the only arm is `0 => Ok(())`.
+path and is rejected. The `0 -> 1` step stamps legacy layouts; `1 -> 2` adds
+optional partial-settlement, provider-statistics and pending-settlement keys
+that default safely when absent.
 
 Steps must be bounded. They may rewrite instance storage but never iterate over
 services or leases. A change to persistent entries is migrated lazily by an

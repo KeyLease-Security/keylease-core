@@ -718,7 +718,149 @@
   },
   {
     "function_v0": {
-      "doc": "",
+      "doc": "Pay a provider for an additional, cumulative usage slice without closing\\nthe lease or its remaining allotment.\\n\\n`verified_calls` is cumulative for the lease and must be greater than\\nthe previously reported count. Only the newly reported calls are paid.",
+      "name": "settle_lease_partial",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Alias for `settle_lease_partial` with the same metered partial semantics.",
+      "name": "partial_settle_lease",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Attested cumulative partial settlement.\\n\\nThe attestation binds the lease, service, cumulative call count and\\nvalidity window. Only calls reported since the prior partial settlement\\nare paid.",
+      "name": "settle_lease_partial_attested",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "UsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Threshold-attested cumulative partial settlement.\\n\\nThe attestation must meet the configured threshold for the service.\\nOnly calls reported since the prior partial settlement are paid.",
+      "name": "partial_settle_threshold",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "ThresholdUsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Settle a lease using a signed usage attestation. Requires provider auth.\\n\\nThe attestation must be signed by the service's registered attestor over\\n[`usage_attestation_message`], and it must name this lease, this service\\nand this exact `verified_calls` (`AttestationMismatch`, `AttestationStale`\\notherwise). Verification happens before any state changes or token\\ntransfers, so a rejected attestation costs the caller nothing but the fee.\\n\\nEvery non-attestation rule of [`KeyLeaseRegistry::settle_lease`] still\\napplies: the lease must be settleable, the caller must own the service,\\nand the lease can only be settled once. A service with no attestor\\nconfigured is rejected with `AttestorNotConfigured` rather than treated\\nas attested \\xe2\\x80\\x94 there would be no key to check the signature against.",
       "name": "settle_lease_attested",
       "inputs": [
         {
@@ -1364,6 +1506,86 @@
   },
   {
     "function_v0": {
+      "doc": "Lifetime settlement totals across every service owned by `provider`.",
+      "name": "provider_stats",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "udt": {
+            "name": "ProviderStats"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Paginated keeper view of pending settlements whose challenge window closed.",
+      "name": "settlements_ready_to_finalize",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "start",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "SettlementPage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Alias with the concise `settlements_ready` name.",
+      "name": "settlements_ready",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "start",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "SettlementPage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Number of calls still available on a lease (zero once settled/expired).\\nNumber of calls still available on a lease (zero once settled/expired).\\nPure read.\\n\\nA revoked lease reports `0` like any other final lease: its allotment\\nexpired unused and the deposit is gone, so there is nothing left to\\nauthorize. The provider's earned count for a revoked lease is the\\n`used_calls` field itself, which revocation leaves at `0`.",
       "name": "remaining_calls",
       "inputs": [
@@ -1747,6 +1969,62 @@
           "doc": "Last index candidate examined. Pass back as `after`.",
           "name": "next",
           "type_": "u64"
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
+      "doc": "Lifetime settlement totals across every service owned by one provider.",
+      "lib": "",
+      "name": "ProviderStats",
+      "fields": [
+        {
+          "doc": "Sum of verified calls paid across all provider settlements.",
+          "name": "settled_calls",
+          "type_": "u64"
+        },
+        {
+          "doc": "Settled leases, plus partial settlements that have been fully settled later.",
+          "name": "settled_leases",
+          "type_": "u64"
+        },
+        {
+          "doc": "Sum of net tokens paid to the provider across all services.",
+          "name": "total_payout",
+          "type_": "i128"
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
+      "doc": "One bounded page of settlements ready for keeper finalization.",
+      "lib": "",
+      "name": "SettlementPage",
+      "fields": [
+        {
+          "doc": "True once the settlement id index has been exhausted.",
+          "name": "done",
+          "type_": "bool"
+        },
+        {
+          "doc": "Index into the pending-settlement list this call did not read; pass back\\nas `start`.",
+          "name": "next_start",
+          "type_": "u64"
+        },
+        {
+          "doc": "Pending, challenge-free settlements whose window has closed.",
+          "name": "settlements",
+          "type_": {
+            "vec": {
+              "element_type": {
+                "udt": {
+                  "name": "Settlement"
+                }
+              }
+            }
+          }
         }
       ]
     }
@@ -3004,11 +3282,6 @@
           "value": 46
         },
         {
-          "doc": "A pending early-cancellation request has passed its validity window.",
-          "name": "CancellationExpired",
-          "value": 54
-        },
-        {
           "doc": "A non-zero protocol fee requires a configured recipient.",
           "name": "FeeRecipientNotSet",
           "value": 47
@@ -3052,6 +3325,11 @@
           "doc": "A refund batch contains a repeated id.",
           "name": "DuplicateLeaseId",
           "value": 55
+        },
+        {
+          "doc": "A pending early-cancellation request has passed its validity window.",
+          "name": "CancellationExpired",
+          "value": 56
         }
       ]
     }

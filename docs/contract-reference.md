@@ -432,6 +432,10 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `approve_early_cancel` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Approve an early cancellation and release the refund immediately. |
 | `transfer_lease` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<(), Error>` | Transfer a lease to a new consumer, moving the access right and the refund path together. |
 | `settle_lease` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Propose a settlement and open the consumer challenge window. |
+| `settle_lease_partial` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Pay a provider for an additional, cumulative usage slice without closing the lease or its remaining allotment. |
+| `partial_settle_lease` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Alias for `settle_lease_partial` with the same metered partial semantics. |
+| `settle_lease_partial_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Attested cumulative partial settlement. |
+| `partial_settle_threshold` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Threshold-attested cumulative partial settlement. |
 | `settle_lease_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Settle a lease using a signed usage attestation. |
 | `settle_lease_threshold_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Settle a lease using an M-of-N threshold usage attestation. |
 | `finalize_settlement` | `(lease_id: u64) -> Result<(), Error>` | Release a proposed settlement after its challenge window has closed. |
@@ -460,6 +464,9 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `quote_lease` | `(service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | Predict what `KeyLeaseRegistry::create_lease` would lock, without auth or a transfer. |
 | `lease_status` | `(lease_id: u64) -> Result<LeaseStatus, Error>` | Derive the lifecycle status of a lease at the current ledger time. |
 | `service_stats` | `(service_id: u64) -> Result<ServiceStats, Error>` | Lifetime settlement totals for a service: leases settled, calls billed and tokens paid out. |
+| `provider_stats` | `(provider: Address) -> ProviderStats` | Lifetime settlement totals across every service owned by `provider`. |
+| `settlements_ready_to_finalize` | `(start: u64, limit: u32) -> Result<SettlementPage, Error>` | Paginated keeper view of pending settlements whose challenge window closed. |
+| `settlements_ready` | `(start: u64, limit: u32) -> Result<SettlementPage, Error>` | Alias with the concise `settlements_ready` name. |
 | `remaining_calls` | `(lease_id: u64) -> Result<u32, Error>` | Number of calls still available on a lease (zero once settled/expired). |
 | `locked_balance` | `(lease_id: u64) -> Result<i128, Error>` | Escrow balance owed to a lease, in token stroops, at the current ledger time. |
 | `get_settlement` | `(lease_id: u64) -> Result<Settlement, Error>` | Fetch the settlement proposed for a lease. |
@@ -1164,6 +1171,69 @@ Propose a settlement and open the consumer challenge window. No funds move yet.
   are written only when funds actually leave escrow, so a challenged or
   still-pending proposal never inflates reported revenue.
 
+### `settle_lease_partial`
+
+```rust
+pub fn settle_lease_partial(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+) -> Result<(), Error>
+```
+
+Pay the provider for newly reported calls immediately, without closing the
+lease or opening a challenge window.
+
+- **Caller / auth:** `provider`, and it must own the lease's service.
+- **Preconditions:** the lease is unsettled, the service has no attestor, and
+  `verified_calls` is greater than the previously reported count and no greater
+  than `allocated_calls`.
+- **Effects:** pays only the additional calls at the lease's original rate,
+  deducting the current protocol fee. The contract stores the remaining deposit
+  and updates `used_calls` and service/provider totals. The lease remains
+  unsettled; a later `settle_lease` can finalize the remaining split.
+- **Errors:** `LeaseNotFound`, `LeaseAlreadySettled`, `InvalidCalls`,
+  `Unauthorized`, `AttestationRequired`, `TokenNotSet`, `FeeTooHigh`,
+  `FeeRecipientNotSet`, `Overflow`, `InvalidTokenBehavior`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+
+### `partial_settle_lease`
+
+Alias for `settle_lease_partial` with the same authorization, validation and
+payment behavior.
+
+### `settle_lease_partial_attested`
+
+```rust
+pub fn settle_lease_partial_attested(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+    attestation: UsageAttestation,
+) -> Result<(), Error>
+```
+
+Perform the same immediate cumulative payment as `settle_lease_partial`, but
+require a valid signature from the service's configured single attestor. The
+attestation must bind the lease, service and cumulative call count.
+
+### `partial_settle_threshold`
+
+```rust
+pub fn partial_settle_threshold(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+    attestation: ThresholdUsageAttestation,
+) -> Result<(), Error>
+```
+
+Perform the same immediate cumulative payment, requiring the configured
+threshold of distinct, ordered attestor signatures.
+
 ### `settle_lease_attested`
 
 ```rust
@@ -1511,6 +1581,9 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `quote_lease` | `(env, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | the `locked_deposit` and `expires_at` `create_lease` would produce |
 | `lease_status` | `(env, lease_id: u64) -> Result<LeaseStatus, Error>` | derived status at current ledger time |
 | `remaining_calls` | `(env, lease_id: u64) -> Result<u32, Error>` | calls left; `0` once settled **or** expired |
+| `provider_stats` | `(env, provider: Address) -> ProviderStats` | lifetime settled calls and net payout across the provider's services |
+| `settlements_ready_to_finalize` | `(env, start: u64, limit: u32) -> Result<SettlementPage, Error>` | pending settlements whose challenge windows have closed |
+| `settlements_ready` | `(env, start: u64, limit: u32) -> Result<SettlementPage, Error>` | alias for `settlements_ready_to_finalize` |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; `0` once settled |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; stays at `locked_deposit` while a settlement is pending or challenged; `0` once finalized or revoked |
 | `get_settlement` | `(env, lease_id: u64) -> Result<Settlement, Error>` | the `Settlement`, else `SettlementNotFound` |
@@ -2066,6 +2139,7 @@ table together.
 | 53 | `InvalidAttestorOrder` | Signatures are not in strictly ascending lexicographical order by signer. |
 | 54 | `InvalidBatchSize` | No lease ids supplied or more than MAX_REVOKE_BATCH. |
 | 55 | `DuplicateLeaseId` | A refund batch contains a repeated id. |
+| 56 | `CancellationExpired` | A pending early-cancellation request has passed its validity window. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI

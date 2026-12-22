@@ -23,6 +23,9 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
 - Storage schema versioning and an admin-authorized `migrate` entry point. A
   v0.2.x registry uses legacy schema `0`; migration to schema `1` writes the
   version stamp without rewriting service or lease records.
+- Metered partial settlements, lifetime provider payout statistics, and a
+  paginated view of settlements ready for keeper finalization. Storage schema
+  `1 -> 2` adds the corresponding derived-state keys.
 - Property test for the lease TTL policy over arbitrary expiry and ledger
   timestamps, asserting monotonicity, grace-window coverage and the documented
   maximum.

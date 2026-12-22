@@ -55,20 +55,21 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 ///
 /// Bump it in the same change that alters a `DataKey` variant, a stored value
 /// shape or the meaning of a stored value, and add the matching step to
-/// `storage::migrate_step`. Purely additive changes that old entries already satisfy
-/// (a new key that defaults when absent) do not need a bump.
+/// `storage::migrate_step`. Even additive keys need a bump when older code
+/// could mis-handle state written using the new layout.
 ///
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `UsageDelegate(u64)`, `Challenges(u32, u64)` |
+/// | `2` | Version 1 plus `PendingSettlements`, `PartialSettlement(u64)`, and `ProviderStats(Address)` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
-/// The fee keys are additive in the same way: an absent `ProtocolFeeBps` is a
-/// zero fee, an absent `FeeRecipient` is no recipient, and an absent
-/// `SettlementFee` means the proposal carries no fee.
-pub const SCHEMA_VERSION: u32 = 1;
+/// The additive keys in version 2 also default safely when absent, so `1 -> 2`
+/// needs no ledger scan or rewrite. Partial-settlement and provider totals
+/// start from their zero values.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Version reported for an initialized registry that has no `SchemaVersion`
 /// entry, i.e. one deployed before the schema was versioned.
@@ -197,6 +198,12 @@ pub enum DataKey {
     UsageDelegate(u64),
     /// Persistent bitmap keyed by bit shift and aligned id prefix.
     Challenges(u32, u64),
+    /// Ordered lease ids with pending settlements, used by keeper pagination.
+    PendingSettlements,
+    /// Calls and escrow remaining after partial settlements, keyed by lease id.
+    PartialSettlement(u64),
+    /// Lifetime provider settlement totals, keyed by provider address.
+    ProviderStats(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +273,8 @@ pub fn migrate_step(_env: &Env, from: u32) -> Result<(), Error> {
         // 0 -> 1: the layout is unchanged; versioning only adds the
         // `SchemaVersion` stamp, which the caller writes after the last step.
         0 => Ok(()),
+        // 1 -> 2: appended keys are optional derived state and default safely.
+        1 => Ok(()),
         _ => Err(Error::SchemaVersionUnsupported),
     }
 }
