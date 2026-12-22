@@ -1,8 +1,6 @@
 # Design note — Optional oracle attestation for metered usage (#136)
 
-> **Status:** Proposed — **awaiting maintainer approval**. No contract code is
-> changed by this note. Per [CONTRIBUTING](https://github.com/KeyLease-Security/keylease-core/blob/main/CONTRIBUTING.md),
-> a maintainer must approve this design before implementation begins.
+> **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 >
 > **Issue:** [#136 — Add optional oracle attestation for metered usage](https://github.com/KeyLease-Security/keylease-core/issues/136)
 > **Target release:** v0.3.0 · **Touches:** `lib.rs`, `types.rs`, `storage.rs`,

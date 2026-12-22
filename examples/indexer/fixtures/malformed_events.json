@@ -1,0 +1,79 @@
+[
+  {
+    "id": "0000000000000300-0000000001",
+    "type": "contract",
+    "ledger": 300,
+    "ledgerClosedAt": "2026-12-18T00:00:00Z",
+    "contractId": "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62",
+    "topic": [
+      "AAAADwAAAA11bmtub3duX2V2ZW50AAAA",
+      "AAAABQAAAAAAAAAB"
+    ],
+    "value": "AAAAEQAAAAEAAAABAAAADwAAAA5zY2hlbWFfdmVyc2lvbgAAAAAAAwAAAAE="
+  },
+  {
+    "id": "0000000000000301-0000000001",
+    "type": "contract",
+    "ledger": 301,
+    "ledgerClosedAt": "2026-12-18T00:00:00Z",
+    "contractId": "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62",
+    "topic": [],
+    "value": "AAAAEQAAAAEAAAAA"
+  },
+  {
+    "id": "0000000000000302-0000000001",
+    "type": "contract",
+    "ledger": 302,
+    "ledgerClosedAt": "2026-12-18T00:00:00Z",
+    "contractId": "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62",
+    "topic": [
+      "AAAADwAAAA1sZWFzZV9jcmVhdGVkAAAA"
+    ],
+    "value": "AAAAEQAAAAEAAAABAAAADwAAAApzZXJ2aWNlX2lkAAAAAAAFAAAAAAAAAAE="
+  },
+  {
+    "id": "0000000000000303-0000000001",
+    "type": "contract",
+    "ledger": 303,
+    "ledgerClosedAt": "2026-12-18T00:00:00Z",
+    "contractId": "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62",
+    "topic": [
+      "AAAADwAAAA1sZWFzZV9yZXZva2VkAAAA",
+      "AAAADwAAAAp3cm9uZ190eXBlAAA="
+    ],
+    "value": "AAAAEQAAAAEAAAACAAAADwAAAAhjb25zdW1lcgAAABIAAAAAAAAAAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEAAAADwAAAAZyZWZ1bmQAAAAAAAoAAAAAAAAAAAAAAAAAAABk"
+  },
+  {
+    "id": "0000000000000304-0000000001",
+    "type": "contract",
+    "ledger": 304,
+    "ledgerClosedAt": null,
+    "contractId": "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62",
+    "topic": [
+      "AAAADwAAABBlbWVyZ2VuY3lfcGF1c2Vk"
+    ],
+    "value": "not_valid_base64!!!"
+  },
+  {
+    "id": "0000000000000305-0000000001",
+    "type": "contract",
+    "ledger": 305,
+    "ledgerClosedAt": "2026-12-18T00:00:00Z",
+    "contractId": "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62",
+    "topic": [
+      "AAAADwAAABBlbWVyZ2VuY3lfcGF1c2Vk"
+    ],
+    "value": "AAAAAQ=="
+  },
+  {
+    "id": "0000000000000306-0000000001",
+    "type": "contract",
+    "ledger": 306,
+    "ledgerClosedAt": "2026-12-18T00:00:00Z",
+    "contractId": "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62",
+    "topic": [
+      "AAAADwAAABBlbWVyZ2VuY3lfcGF1c2Vk"
+    ],
+    "value": "AAAAEQAAAAEAAAACAAAADwAAAAVhZG1pbgAAAAAAABIAAAAAAAAAAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAAAADwAAAA5zY2hlbWFfdmVyc2lvbgAAAAAAAwAAAGM="
+  }
+]

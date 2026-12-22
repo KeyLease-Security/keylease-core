@@ -1,5 +1,27 @@
 # Provider guide
 
+## Command-line helper
+
+[`examples/provider/keylease-provider.sh`](https://github.com/KeyLease-Security/keylease-core/blob/main/examples/provider/keylease-provider.sh)
+validates `.env` settings, contract ids and lease ids before each call while
+keeping signing in the Stellar CLI keystore:
+
+```bash
+cp .env.example .env
+# Set KEYLEASE_CONTRACT_ID, KEYLEASE_SERVICE_ID, KEYLEASE_NETWORK and
+# KEYLEASE_PROVIDER_IDENTITY.
+
+./examples/provider/keylease-provider.sh status --lease-id 1 --env .env
+./examples/provider/keylease-provider.sh settle --lease-id 1 --verified-calls 320 --env .env
+./examples/provider/keylease-provider.sh finalize --lease-id 1 --env .env
+./examples/provider/keylease-provider.sh approve-cancel --lease-id 1 --verified-calls 320 --env .env
+./examples/provider/keylease-provider.sh reject-cancel --lease-id 1 --env .env
+```
+
+Pass `--dry-run` to print the planned `stellar contract invoke` commands without
+submitting anything to the network. The helper never accepts or writes a secret
+seed.
+
 You run an API or RPC endpoint. This guide shows how to sell metered access to it
 with KeyLease instead of handing out a static key, using only Stellar tooling and
 the Soroban contract.
@@ -111,6 +133,16 @@ stellar contract invoke \
   --send=yes -- settle_lease --provider $PROVIDER --lease_id 1 --verified_calls 320
 ```
 
+The registry credits you `verified_calls × rate_per_call` and credits the rest to
+the consumer, then emits `lease_settled { lease_id, provider, verified_calls,
+payout, refund }`. Withdraw your credit with:
+
+```bash
+stellar contract invoke \
+  --id $REGISTRY --source-account provider --network testnet \
+  --send=yes -- claim --beneficiary $PROVIDER
+```
+
 That call moves no funds. It records `verified_calls × rate_per_call` as your
 payout, records the rest as the consumer's refund, and emits
 `lease_settlement_proposed { lease_id, provider, verified_calls, payout, refund,
@@ -125,10 +157,30 @@ stellar contract invoke \
 ```
 
 Finalization emits `lease_settled { lease_id, provider, verified_calls, payout,
-refund }` and transfers the payout to you and the refund to the consumer.
+protocol_fee, refund }` and transfers the net payout to you, the fee to the
+configured recipient and the refund to the consumer.
 
 Settle with `verified_calls = 0` to propose a full refund for a lease you could
 not serve.
+
+### Require signed usage attestations
+
+If you want settlement to carry cryptographic attestation of the reported count,
+opt the service into attestation:
+
+```bash
+stellar contract invoke \
+  --id $REGISTRY --source-account provider --network testnet \
+  --send=yes -- set_service_attestor \
+     --provider $PROVIDER --service_id 1 \
+     --attestor <64_HEX_CHARS>
+```
+
+After that, `settle_lease` returns `AttestationRequired`; settle with
+`settle_lease_attested`, signing the usage attestation payload documented in the
+[contract reference](contract-reference.md#settle_lease_attested). Attestation
+mode is per service. Clear it by setting `--attestor` to none so the service
+returns to unsigned settlement.
 
 ### Settling rules
 
@@ -175,12 +227,53 @@ settled cannot be cancelled early.
 
 ## 6. Accounting
 
+`settle_lease` credits your pull-payment balance; `claim` moves it to your
+account. Nothing else pays you. Balances accumulate across leases, so you can
+settle a queue and claim once. Until you claim, the registry holds the credited
+amount on your behalf — there is no yield, and no one else can withdraw it.
+
+- **Revenue recognised:** `verified_calls × rate_per_call` per settlement,
+  published in the `lease_settled` event.
+- **Unused consumer balance:** credited to the consumer at settlement, or via
+  `revoke_expired_lease` after the 24h grace window.
 `finalize_settlement` pays you from escrow. Nothing else does. The registry never
 holds funds on your behalf after finalization, and there is no yield or custody
 to manage.
 
-- **Revenue recognised:** `verified_calls × rate_per_call` per settlement,
-  published in the `lease_settled` event at finalization.
+- **Revenue recognised:** `verified_calls × rate_per_call` gross, less the
+  protocol fee, per settlement. The `lease_settled` event publishes the gross
+  components separately: `payout` is what you receive and `protocol_fee` is what
+  the protocol withholds.
+
+### Protocol fee rounding
+
+The fee is computed on the gross earned amount (`verified_calls × rate_per_call`)
+in basis points, then **rounded down** to a whole token unit:
+
+```text
+fee = floor(earned × fee_bps / 10_000)
+```
+
+- The cap is `1_000` bps (10%); any higher value is rejected with `FeeTooHigh`.
+- Rounding always favors you and the consumer: the fee can only shrink, never
+  grow past the configured share, and the consumer refund is never reduced by
+  the fee.
+- A small earned amount can round to a zero fee (e.g. 1 unit at 10% = 0.1,
+  floored to 0).
+- Revoked leases and upheld challenges pay no fee at all.
+
+**Worked examples** (rate `1_000_000` stroops/call, 10 calls leased = 10 units
+earned when fully used):
+
+| Earned (units) | fee_bps | Fee (`floor(earned × bps / 10_000)`) | You receive | Consumer refund |
+| --- | --- | --- | --- | --- |
+| 1 | 1_000 (10%) | 0 | 1 | 9 |
+| 6 | 250 (2.5%) | 0 | 6 | 4 |
+| 600 | 250 (2.5%) | 15 | 585 | 400 |
+| 600 | 1_000 (10%) | 60 | 540 | 400 |
+
+Use `preview_settlement` to check the exact split before you propose one.
+
 - **Lifetime totals:** `service_stats --service_id <id>` returns
   `settled_leases`, `settled_calls` and `total_payout` for one service without
   replaying history. It counts every path that pays the provider — a finalized

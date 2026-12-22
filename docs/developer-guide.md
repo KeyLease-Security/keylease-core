@@ -81,9 +81,11 @@ It covers argument parsing, the mainnet guard, `--dry-run` plans and the
 | `contracts/registry/src/errors.rs` | Stable `Error` codes (never reuse a number). |
 | `contracts/registry/src/test.rs` | Lifecycle, SAC, events, upgrade and re-entrancy tests. |
 | `contracts/mock_token/` | Test/sandbox SEP-41 token. |
-| `scripts/deploy-testnet.sh` | Sequential testnet deploy and upgrade. |
+| `scripts/deploy-testnet.sh` | Sequential testnet deploy. Upgrades use `scripts/upgrade.sh`. |
 | `scripts/sandbox-local.sh` | Local-network sandbox: deploy, write `.env.sandbox`, tear down. |
 | `scripts/check-no-std.sh` | Checks the release Wasm is built without `std` and crates forbid `unsafe`. |
+| `scripts/check-release.sh` | Verifies version, release notes, changelog, clean tree, and optional Wasm checksums before tagging. |
+| `scripts/sync-contract-reference.sh` | Checks or regenerates ABI tables in `docs/contract-reference.md` from `contracts/registry/abi_snapshot.json`. |
 | `scripts/create-issues.sh` | Batch Wave backlog creation. |
 | `scripts/setup-repo.sh` | Topics, labels, branch protection. |
 | `tests/` | bats coverage for the shell scripts, with CLI stubs in `tests/stubs`. |
@@ -120,6 +122,38 @@ Never commit secret seeds. `.env` is gitignored.
 7. If the change adds or modifies exported functions, events, or error
    discriminants, update the ABI snapshot (see [ABI snapshot](#abi-snapshot)).
 
+## Event schema changes
+
+Events are part of the ABI. The full policy and the indexer branching example are
+in [Integration — Event schema policy](integration.md#event-schema-evolution-and-deprecation-policy).
+
+- `EVENT_SCHEMA_VERSION` in `events.rs` and the `eventSchemaVersion` literal in
+  `lib.rs` `contractmeta!` must match. Bump both when an existing event payload
+  adds a field. Update the `SUPPORTED_EVENT_SCHEMA_VERSION` constant in
+  `examples/indexer`, the contract reference, the release compatibility matrix
+  and the release notes in the same PR.
+- Do not bump the version for a new event type, an internal logic change, an
+  error code, a storage change or a release version change. Existing payloads
+  have not changed.
+- Never remove, rename or retype a payload field, and never change a topic name,
+  position or count. Topics are frozen filter keys. Add a new field or a new
+  event instead.
+- Never rename an event in place. Emit the replacement alongside the old event
+  for at least one minor release, mark the old event deprecated in this page and
+  the contract reference, and call out the removal in `CHANGELOG.md` and the
+  release notes. Never reuse the old name or its topic positions for another
+  meaning.
+- Old schema versions stay supported for read indefinitely. Indexers must accept
+  `schema_version` 0 through their supported maximum and quarantine newer
+  versions instead of dropping them.
+- Event tests that guard this are
+  `test_init_event_is_versioned_on_the_wire`,
+  `test_service_and_lease_events_are_versioned`,
+  `test_revoke_event_is_versioned`,
+  `test_schema_version_is_payload_only_topics_stay_put` and
+  `test_lease_created_event_topics_and_payload_are_exact` in
+  `contracts/registry/src/test.rs`.
+
 ## Code standards
 
 - `#![no_std]` — no `std` in contract code; the target is `wasm32v1-none`.
@@ -154,7 +188,7 @@ by `#[contractevent]`:
 assert_single_event(
     &env,
     &registry_id,
-    &LeaseSettled { lease_id, provider, verified_calls, payout, refund },
+    &LeaseSettled { lease_id, provider, verified_calls, payout, protocol_fee, refund },
 );
 ```
 
@@ -173,11 +207,17 @@ contract ABI: exported functions, event specs, and error discriminants. The
 `abi_snapshot` test in `contracts/registry/src/test_abi.rs` compares the
 current contract surface against this file and fails on any drift.
 
-To update the snapshot after a legitimate additive change:
+To update the snapshot and refresh the marked tables in
+[`docs/contract-reference.md`](contract-reference.md) after a legitimate
+additive change:
 
 ```bash
 UPDATE_ABI_SNAPSHOT=1 cargo test -p keylease-registry abi_snapshot -- --nocapture
+./scripts/sync-contract-reference.sh --update
 ```
+
+CI runs `./scripts/sync-contract-reference.sh --check` on every pull request and
+fails if `docs/contract-reference.md` drifts from `abi_snapshot.json`.
 
 Review the diff carefully — renames, removals, reordering, or discriminant
 changes are breaking ABI changes and should not be accepted without an explicit
@@ -281,10 +321,19 @@ cargo clippy --target wasm32v1-none --release --all -- -D warnings
 cargo test --all
 cargo build --target wasm32v1-none --release --all
 ./scripts/check-no-std.sh --no-build
+./scripts/check-release.sh vX.Y.Z --verify-wasm
 cargo deny check
 ./scripts/scan-malware.sh
 pip install -r requirements-docs.txt && mkdocs build --strict
 ```
+
+`./scripts/check-release.sh vX.Y.Z --verify-wasm` mirrors the preconditions in
+[`.github/workflows/release.yml`](https://github.com/KeyLease-Security/keylease-core/blob/main/.github/workflows/release.yml):
+it verifies that `Cargo.toml` (and the `contracts/registry/Cargo.toml`
+`keylease-mock-token` pin) match `X.Y.Z`, checks that
+`docs/releases/vX.Y.Z.md` and `## [X.Y.Z]` in `CHANGELOG.md` exist, enforces a
+clean git tree (pass `--allow-dirty` while staging local edits), and prints or
+verifies SHA-256 digests (`--checksums <FILE>`) for the built Wasm artifacts.
 
 The first four are the CI jobs every commit must pass, and
 `check-no-std.sh` runs inside the `Build (wasm32v1-none)` job; `cargo deny check` and
@@ -331,6 +380,15 @@ feeds.
 | Source revision | the tag cut in step 4 | Testnet table, "Deployed from" |
 | CycloneDX SBOM | `sbom-cyclonedx` artifact of the tagged CI run | release notes "Artifacts" link |
 
+Also add or update the release's row in the
+[Release compatibility matrix](deployments.md#release-compatibility-matrix) in
+`docs/deployments.md`. Record the workspace version from `Cargo.toml`, the Wasm
+hash from the deployment record (or `Not recorded` when no deployment lists
+one), the storage schema from `SCHEMA_VERSION` and `schema_version()`, the event
+schema from `EVENT_SCHEMA_VERSION` and the `eventSchemaVersion` metadata, and
+the migration requirement from the release notes. Do not guess a value that the
+release notes and deployment record do not record.
+
 The built digest and the on-chain hash are the same value only if the build is
 reproducible: check out the tag, run
 `cargo build --target wasm32v1-none --release --all` and compare against
@@ -373,6 +431,59 @@ Rules for upgrades:
   transitions.
 - Bump the workspace version so `version()` and `contractmeta!` change.
 - Settle or revoke in-flight leases before changing token semantics.
+
+## Storage schema migration playbook
+
+Use this when a change alters a `DataKey` variant, a stored struct's fields, or
+the meaning of a stored value. Purely additive changes that old entries already
+satisfy (a new key that defaults when absent) do not need a bump.
+
+1. **Bump the version.** Raise `SCHEMA_VERSION` in
+   `contracts/registry/src/storage.rs` and the `storageSchemaVersion` metadata in
+   `contracts/registry/src/lib.rs` in the same PR (a test fails if they diverge),
+   and add a row to the version table in the `SCHEMA_VERSION` docs.
+2. **Add the migration step.** Add the `N-1 => ...` arm to
+   `storage::migrate_step`. The arm must be **bounded**: it may rewrite instance
+   storage, but it must never iterate over services or leases. Persistent entries
+   are migrated lazily, by an accessor that reads both the old and the new shape
+   and writes the new one on the next save (see `get_lease`'s `LegacyLease`
+   fallback for the pattern).
+3. **Preserve legacy decoding.** Append fields to `#[contracttype]` structs; never
+   reorder, rename or remove one. If a field is added, the accessor must tolerate
+   its absence in entries written before the upgrade, as `get_lease` does for
+   `created_at`.
+4. **Add upgrade fixture tests.** Seed state in the old shape, assert the
+   registry is stopped with `SchemaMigrationRequired` (38), run `migrate`, and
+   assert the old data reads back correctly and the registry runs again. Also add
+   a downgrade test asserting `SchemaVersionUnsupported` (39).
+5. **Document it.** Add a design note under `docs/design/` and a release note
+   stating that the upgrade stops the registry until `migrate` runs.
+
+### Exact on-chain sequence
+
+1. `propose_upgrade --admin $ADMIN --new_wasm_hash <hash>` (starts the 24 h delay).
+2. Wait until `ledger.timestamp() >= execute_after` (read it with
+   `get_pending_upgrade`).
+3. `execute_upgrade --admin $ADMIN` (installs the new Wasm; registry stops).
+4. `migrate --admin $ADMIN` in the very next transaction (runs every step from
+   the stored version to the code version atomically, stamps the new version,
+   emits `schema_migrated`).
+5. Verify `schema_version() == code_schema_version()` and that pre-upgrade leases
+   and services read back unchanged, then resume traffic.
+
+### Rollback behaviour
+
+- If `migrate` fails, nothing is written and the registry stays stopped. Reinstall
+  the previous Wasm hash with `propose_upgrade` / `execute_upgrade`; the stored
+  data is still in the old schema. The 24 h time lock still applies.
+- After a successful migration, rolling back to the old Wasm leaves the registry
+  stopped with `SchemaVersionUnsupported` (39): the old code cannot read the new
+  data and must not write over it.
+- A downgrade is never migrated; `migrate` refuses when the stored schema is newer
+  than the running Wasm.
+
+See [Deployment — Storage schema migrations](deployment.md#storage-schema-migrations)
+and [Contract reference — Schema gate](contract-reference.md#schema-gate).
 
 ## Reading contract state and events
 

@@ -346,6 +346,20 @@ Open a draft PR or comment on the issue with:
 
 A maintainer will approve the note before you begin coding.
 
+## Opening an issue
+
+Use the standard templates under `.github/ISSUE_TEMPLATE/` when reporting bugs or
+proposing changes:
+
+- **Bug report:** [`.github/ISSUE_TEMPLATE/bug_report.md`](./.github/ISSUE_TEMPLATE/bug_report.md)
+  (include the network, contract id/version, exact command or call, error code,
+  ledger time, and expected vs. actual behaviour — never paste secrets).
+- **Feature request:** [`.github/ISSUE_TEMPLATE/feature_request.md`](./.github/ISSUE_TEMPLATE/feature_request.md)
+  (describe the problem, proposed change, alternatives, and ABI/storage impact).
+
+For security vulnerabilities, do not file a public issue; see
+[Reporting security issues](#reporting-security-issues).
+
 ## Pull requests
 
 - Keep the diff focused; split unrelated changes into separate PRs.

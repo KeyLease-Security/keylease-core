@@ -44,6 +44,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+# Sourced at runtime; standalone shellcheck without -x does not follow external files.
+# shellcheck source=scripts/lib/common.sh disable=SC1091
+. "$REPO_ROOT/scripts/lib/common.sh"
+
 ENV_FILE="$REPO_ROOT/.env.sandbox"
 SANDBOX_LOG="$REPO_ROOT/.stellar/sandbox.log"
 REGISTRY_WASM="$REPO_ROOT/target/wasm32v1-none/release/keylease_registry.wasm"
@@ -71,58 +75,26 @@ while [ $# -gt 0 ]; do
     --force)   FORCE=1 ;;
     --teardown) MODE="teardown" ;;
     -h|--help)
-      awk 'NR > 1 { if ($0 ~ /^set -euo pipefail/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+      kl_usage_from_header "${BASH_SOURCE[0]}"
       exit 0
       ;;
-    *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    *) kl_unknown_arg "$1" ;;
   esac
   shift
 done
 
-step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
-info() { printf '    %s\n' "$*"; }
-die()  { printf '\n\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+step() { kl_step "$@"; }
+info() { kl_info "$@"; }
+die()  { kl_die "$@"; }
 
 # A state-changing or network-touching command. In --dry-run it is printed
 # instead of executed; plan output goes to fd 3 so the caller's $(...) capture
 # does not swallow it.
-exec 3>&1
+kl_init_dry_run
 
-format_cmd() {
-  local out="" arg
-  for arg in "$@"; do
-    if [ -z "$out" ]; then
-      out="$(printf '%q' "$arg")"
-    else
-      out="$out $(printf '%q' "$arg")"
-    fi
-  done
-  printf '%s' "$out"
-}
-
-plan() {
-  printf '    [dry-run] %s\n' "$(format_cmd "$@")" >&3
-}
-
-run() {
-  if [ "$DRY_RUN" = "1" ]; then
-    plan "$@"
-  else
-    "$@"
-  fi
-}
-
-# run_capture <placeholder> <command...>
-run_capture() {
-  local placeholder="$1"
-  shift
-  if [ "$DRY_RUN" = "1" ]; then
-    plan "$@"
-    printf '%s' "$placeholder"
-  else
-    "$@"
-  fi
-}
+plan() { kl_plan "$@"; }
+run() { kl_run_send "$@"; }
+run_capture() { kl_run_capture "$@"; }
 
 network_is_up() {
   stellar network health --network local >/dev/null 2>&1
@@ -438,6 +410,8 @@ cat <<EOF
          --network local --send=yes -- create_lease \\
            --consumer $CONSUMER --service_id $SERVICE_ID \\
            --requested_calls 100 --duration_secs 120
+   - Or run the end-to-end attested settlement example (local sandbox only):
+       ./examples/attested-settlement/settle-attested-local.sh
    - Read the lifecycle:
        stellar events --id $REGISTRY --network local -c 50
    - Tear it all down:

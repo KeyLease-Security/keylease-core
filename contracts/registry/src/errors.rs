@@ -49,8 +49,8 @@ pub enum Error {
     /// The service has no attestor configured, so `settle_lease_attested` is the
     /// wrong entry point for it. Plain `settle_lease` is.
     AttestorNotConfigured = 18,
-    /// The service requires an attestation, and plain `settle_lease` cannot
-    /// supply one.
+    /// The service requires an attestation, and plain `settle_lease` or
+    /// `approve_early_cancel` cannot supply one.
     AttestationRequired = 19,
     /// The attestation is for a different lease, service or call count than the
     /// settlement it is presented with.
@@ -114,4 +114,57 @@ pub enum Error {
     /// service registrations and lease creations are refused; settlements and
     /// consumer revocations remain available.
     ContractPaused = 44,
+    /// A token transfer did not debit and credit the requested amount exactly.
+    InvalidTokenBehavior = 45,
+    /// The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`.
+    FeeTooHigh = 46,
+    /// A non-zero protocol fee requires a configured recipient.
+    FeeRecipientNotSet = 47,
+    /// The registry itself cannot receive protocol fees.
+    InvalidFeeRecipient = 48,
+    /// Invalid threshold attestor configuration (empty set, exceeds
+    /// `MAX_ATTESTOR_SET_SIZE`, `threshold == 0` or `> attestors.len()`, or
+    /// duplicate key in set).
+    InvalidAttestorConfig = 49,
+    /// Fewer than `threshold` signatures were supplied for threshold attestation.
+    InsufficientAttestations = 50,
+    /// More than one signature from the same attestor key was supplied.
+    DuplicateAttestorSignature = 51,
+    /// A signature's signer public key is not in the service's attestor set.
+    UnknownAttestor = 52,
+    /// Signatures are not in strictly ascending lexicographical order by signer.
+    InvalidAttestorOrder = 53,
+    /// No ids supplied or batch exceeds its maximum allowed size.
+    InvalidBatchSize = 54,
+    /// A refund batch contains a repeated id.
+    DuplicateLeaseId = 55,
+    /// A service batch contains a repeated id.
+    DuplicateServiceId = 56,
+    /// Requested calls or duration exceeds the service's configured lease limits.
+    ServiceLimitExceeded = 57,
+    /// The single-key attestor public key is all zeroes, which cannot verify
+    /// any Ed25519 signature and would block every attested settlement.
+    InvalidAttestorKey = 58,
+    /// `propose_upgrade` was called with an all-zero Wasm hash, which names no
+    /// uploaded artifact and could only fail after the upgrade delay.
+    InvalidWasmHash = 59,
+    /// The registry contract's own address cannot be configured as the escrow
+    /// token.
+    InvalidToken = 60,
+    /// The address passed to `set_token` did not answer the read-only SEP-41
+    /// `balance` probe.
+    InvalidTokenInterface = 61,
+    /// No lease transfer proposal is pending for the lease.
+    NoPendingLeaseTransfer = 62,
+    /// The pending lease transfer is past its `expires_at` and can no longer
+    /// be accepted. The current consumer must propose again.
+    LeaseTransferExpired = 63,
+    /// The provider retired the service, so it can no longer be used for new leases.
+    ServiceRetired = 64,
+    /// Creating the lease would push the total escrowed value above the
+    /// admin-configured cap set with `set_escrow_cap`.
+    EscrowCapExceeded = 65,
+    /// `set_escrow_cap` was given a non-positive cap, or one below the value
+    /// already locked in escrow.
+    InvalidEscrowCap = 66,
 }

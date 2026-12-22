@@ -24,6 +24,51 @@ A good report includes:
 Please give us a reasonable window to ship a fix before public disclosure. We
 will credit reporters in the release notes unless you ask us not to.
 
+## Severity classification
+
+Reports are triaged by impact on escrowed funds, settlement integrity, and
+privileged controls:
+
+| Severity | Scope and concrete examples |
+| --- | --- |
+| **Critical** | Direct theft, permanent loss, or stranding of escrowed deposits; double settlement or re-entrancy draining contract balance; unauthorized `upgrade`, `set_token`, or admin takeover. |
+| **High** | Authorization bypass on lease or service mutations; blocking or front-running the consumer refund path (`revoke_expired_lease`); bypassing the challenge window or inflating provider payouts beyond `allocated_calls × rate_per_call`. |
+| **Medium** | Incorrect `service_stats` accounting, griefing that forces unexpected storage rent or TTL eviction without direct fund theft, or edge-case DoS against a single service or lease. |
+| **Low** | Non-fund-impacting event schema mismatches, minor state inconsistencies with no security boundary crossed, or hardening suggestions. |
+
+## Response timeline and coordinated disclosure
+
+- **Initial acknowledgment:** within 48 hours of receiving a private report.
+- **Triage and severity assessment:** within 5 business days, including a
+  confirmation of whether the report is in scope and its assigned severity.
+- **Fix targets:** Critical within 7 days; High within 14 days; Medium within
+  30 days; Low scheduled into a regular release. Timelines may adjust when an
+  on-chain upgrade requires the mandatory 24-hour timelock.
+- **Reporter updates:** maintainers update the reporter in the private GitHub
+  advisory thread (or email thread) at triage, when a fix is ready for review,
+  and before a release or advisory is published.
+- **Coordinated disclosure:** reporters are asked to keep details confidential
+  until a fix is released and deployed, or 90 days after the initial report,
+  whichever comes first. Early disclosure may be agreed upon in writing if
+  active exploitation is observed.
+
+## Emergency pause and upgrade criteria
+
+Maintainers trigger an emergency response when a confirmed Critical or High
+vulnerability threatens active escrowed funds or settlement integrity:
+
+- **Emergency pause:** the admin invokes `pause` to halt new leases and new
+  commitments while keeping consumer refunds and existing dispute resolution
+  available. See the [emergency pause design note](./docs/design/emergency-pause.md)
+  and [`pause` reference](./docs/contract-reference.md#pause).
+- **Emergency upgrade:** fixes to contract logic follow the time-locked
+  `propose_upgrade` → `execute_upgrade` flow so consumers can inspect the new
+  Wasm hash and exit before activation. See the
+  [time-locked upgrade design note](./docs/design/upgrade-timelock.md),
+  [`propose_upgrade` reference](./docs/contract-reference.md#propose_upgrade),
+  and the [mainnet runbook](./docs/mainnet-runbook.md) for deployment and
+  key-custody requirements.
+
 ## Scope
 
 **In scope** — the `KeyLeaseRegistry` contract (`contracts/registry`):

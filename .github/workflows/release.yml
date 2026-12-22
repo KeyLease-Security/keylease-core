@@ -17,38 +17,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Fail if the tag does not match the workspace version
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          echo "workspace version: ${VERSION} / tag: ${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} does not match workspace version ${VERSION} (expected v${VERSION})"
-            exit 1
-          fi
+      - name: Verify release preconditions
+        run: ./scripts/check-release.sh "${GITHUB_REF_NAME}"
 
-      - name: Fail if release notes or changelog entry are missing
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          NOTES="docs/releases/${GITHUB_REF_NAME}.md"
-          if [ ! -f "$NOTES" ]; then
-            echo "::error::Missing release notes: ${NOTES}"
-            exit 1
-          fi
-          if ! grep -Fq "## [${VERSION}]" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no section for ${VERSION}"
-            exit 1
-          fi
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32v1-none
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build Soroban contracts
         run: cargo build --target wasm32v1-none --release --all
@@ -69,7 +46,7 @@ jobs:
           cat wasm-sha256.txt
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ github.ref_name }}
           name: KeyLease Core ${{ github.ref_name }}

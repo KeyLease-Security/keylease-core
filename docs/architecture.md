@@ -21,9 +21,9 @@ flowchart TB
         EV[["Contract events<br/>lease_created · lease_transferred · settlement_proposed · challenged · lease_settled · lease_revoked"]]
     end
 
-    DEV -- "create_lease (auth: consumer)" --> REG
-    PROV -- "register_service · settle_lease (auth: provider)" --> REG
-    REG -- "transfer / refund" --> TOK
+    DEV -- "create_lease · transfer_lease · revoke_expired_lease (auth: consumer)" --> REG
+    PROV -- "register_service · settle_lease · update_service (auth: provider)" --> REG
+    REG -- "transfer on deposit / payout / refund" --> TOK
     REG -. "typed events" .-> EV
     EV -. "subscribe" .-> IDX
     IDX -. "verify + meter" .-> PROV
@@ -49,14 +49,26 @@ the proposed payout/refund split and any consumer challenge against it.
 ### SEP-41 token
 
 The registry holds no privileged token logic. It calls the standard SEP-41
-`transfer` on the token configured by the admin:
+`transfer` and `balance` methods on the token configured by the admin:
 
 - the **native Stellar Asset Contract** wraps XLM (the usual Testnet choice),
-- any custom SEP-41 asset works without a contract change,
+- custom SEP-41 assets must report truthful, stable balances and transfer exact
+  amounts; fee-on-transfer and rebasing tokens are unsupported,
 - `contracts/mock_token` exists only for tests and local sandboxes.
 
-The token boundary is a cross-contract call, so the money paths follow
-checks-effects-interactions and are tested against a re-entrant token.
+The token boundary is a cross-contract call, so settlement and revocation only
+record claimable balances and the token is called by `claim`. That money path
+follows checks-effects-interactions (the balance is removed before the
+transfer) and is tested against a re-entrant token.
+Every inbound and outbound transfer is checked for an exact sender debit and
+recipient credit. A mismatch fails atomically with `InvalidTokenBehavior`. The
+token boundary is a cross-contract call, so the money paths follow
+checks-effects-interactions and are tested against fee-on-transfer and
+re-entrant tokens.
+
+Each deployment uses one escrow token, and the capped protocol fee is charged
+only on provider earnings. The [ADR](design/286-single-escrow-token-and-fee-model.md)
+records the decision, the rejected alternatives and the limits.
 
 ### Consumers of the ledger
 
@@ -95,6 +107,10 @@ sequenceDiagram
         P-->>C: 401 / 403 / 429
     end
     P->>R: settle_lease(provider, lease_id, verified_calls)
+    R-->>P: lease_settled event (payout + refund credited)
+    P->>R: claim(provider)   (consumer claims its refund separately)
+    R->>T: transfer(registry → beneficiary)
+    R-->>P: claimed event
     R-->>P: lease_settlement_proposed event (funds still locked)
     Note over C,R: 24h consumer challenge window
     C->>R: challenge_settlement(consumer, lease_id, evidence_hash)  (optional)
@@ -212,7 +228,9 @@ was never paid for.
 | Path | Who authenticates | State written first | Token transfers out |
 | --- | --- | --- | --- |
 | `create_lease` | consumer | `Lease(lease_id)`, `LeaseCount` | — (one transfer **in**) |
-| `transfer_lease` | current consumer | `Lease.consumer`, pending cancel request cleared | — |
+| `propose_lease_transfer` | current consumer | `PendingLeaseTransfer(lease_id)`; lease unchanged | — |
+| `accept_lease_transfer` | proposed recipient | `Lease.consumer`, pending cancel request, delegate and proposal cleared | — |
+| `transfer_lease` | current consumer | `Lease.consumer`, pending cancel request and transfer proposal cleared | — |
 | `settle_lease` → `finalize_settlement` | provider, then anyone after the challenge window | `used_calls`, `settled = true`, then `Settlement.state = Finalized` | payout + refund |
 | `revoke_expired_lease` | consumer (must be the lease's) | `settled = true` | full `locked_deposit` |
 
@@ -243,6 +261,7 @@ claims to represent, and the consumer always has an exit.
 | `Admin`, `Token` | instance | extended on every state change (≈30 days) |
 | `SchemaVersion` | instance | stamped by `init`, rewritten by `migrate`; see [Storage schema migrations](deployment.md#storage-schema-migrations) |
 | `PendingAdmin` | instance | single admin hand-over awaiting acceptance; shares the instance TTL |
+| `PendingLeaseTransfer(u64)` | persistent | proposed two-step lease transfer; standard ~30-day TTL, removed on accept/cancel/settle/direct transfer |
 | `ServiceCount`, `LeaseCount` | instance | same as instance |
 | `Service(u64)` | persistent | extended on save and by `bump_service` (≈30 days) |
 | `Lease(u64)` | persistent | extended for the lease's remaining term **plus** the 24h grace window and a one-day read buffer, or by `bump_lease` |
@@ -268,6 +287,47 @@ write that created it, and a marker is never left alive longer than the lease it
 describes. At the ledger where an extension is due, `get_lease` estimates at 113
 stroops (all instructions) against 48,798 for `bump_lease`, of which 48,684 is
 persistent rent.
+
+### Read-only views and storage TTL
+
+Every view below is pure: it reads the listed keys and extends no TTL. The two
+explicit bump entry points are the only way to keep such state alive.
+
+| View | Keys read | Extends TTL? |
+| --- | --- | --- |
+| `get_admin` | `Admin` (instance) | no |
+| `get_pending_admin` | `PendingAdmin` (instance) | no |
+| `get_pending_lease_transfer` | `PendingLeaseTransfer(u64)` (persistent) | no |
+| `get_token` | `Token` (instance) | no |
+| `get_protocol_fee` | `ProtocolFeeBps`, `FeeRecipient` (instance) | no |
+| `get_protocol_constants` | none (compiled constants) | no |
+| `get_pending_upgrade` | `PendingUpgrade` (instance) | no |
+| `version` | contract metadata only | no |
+| `schema_version` | `SchemaVersion` (instance) | no |
+| `code_schema_version` | none (compiled constant) | no |
+| `service_count` | `ServiceCount` (instance) | no |
+| `lease_count` | `LeaseCount` (instance) | no |
+| `get_service` | `Service(u64)` (persistent) | no |
+| `services_for_provider` | `ProviderServices(Address)` plus each `Service(u64)` it lists | no |
+| `get_services` | `Service(u64)` entries in range | no |
+| `get_lease` | `Lease(u64)` (persistent) | no |
+| `get_leases` | `Lease(u64)` entries in range | no |
+| `quote_lease` | `Service(u64)`, `Token` | no |
+| `preview_settlement` | `Lease(u64)`, `Service(u64)`, protocol fee (instance) | no |
+| `preview_early_cancel` | `Lease(u64)`, `Service(u64)` | no |
+| `lease_status` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
+| `remaining_calls` | `Lease(u64)` | no |
+| `locked_balance` | `Lease(u64)`, and `Settlement(u64)` plus `SettlementFee(u64)` when settled | no |
+| `get_settlement` | `Settlement(u64)`, `SettlementFee(u64)` | **yes** (settlement and fee entries) |
+| `is_paused` | `Paused` (instance) | no |
+| `service_stats` | `ServiceStats(u64)` (persistent) | no |
+
+`bump_service` extends `Service(u64)` and, when present, `ServiceAttestor(u64)`,
+to `LEDGER_BUMP_EXTEND` (≈30 days) clamped to `MAX_ENTRY_TTL_LEDGERS`. It costs
+persistent rent for that horizon and never reads the record. `bump_lease`
+extends `Lease(u64)` (and `LeaseRevoked(u64)` when present) to the lease's own
+remaining term plus the 24-hour grace window and one-day read buffer, clamped to
+the same ceiling; it rejects a settled lease with `LeaseAlreadySettled` (7).
 
 Because reads stopped bumping, state that is only ever looked at has to be kept
 alive deliberately, and `create_lease` therefore extends the service it leases

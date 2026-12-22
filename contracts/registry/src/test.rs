@@ -1,33 +1,44 @@
+extern crate std;
+
 use soroban_sdk::{
-    contract, contractimpl, contracttype,
+    contract, contracterror, contractimpl, contracttype,
     testutils::{
         storage::{Instance as _, Persistent as _},
         Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
-    token, xdr, Address, BytesN, Env, Event, IntoVal, Map, Symbol, TryFromVal, Val, Vec,
+    token, xdr, Address, Bytes, BytesN, Env, Event, IntoVal, Map, String, Symbol, TryFromVal, Val,
+    Vec,
 };
 
 use keylease_mock_token::{MockToken, MockTokenClient};
 
 use crate::events::{
     AdminTransferAccepted, AdminTransferCanceled, AdminTransferProposed, ContractUpgraded,
-    EmergencyPaused, EmergencyUnpaused, EscrowTokenSet, LeaseCancellationRejected,
+    EmergencyPaused, EmergencyUnpaused, EscrowCapSet, EscrowTokenSet, LeaseCancellationRejected,
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
-    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, RegistryInitialized,
-    SchemaMigrated, ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled,
+    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
+    LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeSet,
+    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
+    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
     UpgradeProposed, EVENT_SCHEMA_VERSION,
 };
 use crate::storage::{
     self, DataKey, LEDGER_BUMP_EXTEND, LEDGER_BUMP_THRESHOLD, LEGACY_SCHEMA_VERSION,
     MAX_ENTRY_TTL_LEDGERS,
 };
+use crate::test_ed25519;
 use crate::test_wasm::UPGRADE_TEST_WASM;
-use crate::types::{Service, ServiceStats, UsageAttestation};
+use crate::types::{
+    AttestorSet, AttestorSignature, Service, ServiceStats, ThresholdUsageAttestation,
+    UsageAttestation,
+};
 use crate::{
-    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus, PendingAdminTransfer,
-    SettlementState, ADMIN_TRANSFER_WINDOW_SECS, CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT,
-    MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
+    PendingAdminTransfer, PendingLeaseTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS,
+    ATTESTATION_MESSAGE_LEN, CHALLENGE_WINDOW_SECS, LEASE_TRANSFER_WINDOW_SECS,
+    MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE,
+    MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
@@ -39,6 +50,384 @@ const GRACE: u64 = 24 * 60 * 60;
 /// Ledgers to jump so an entry extended to the bump target falls below the bump
 /// threshold while keeping enough life left to stay readable.
 const LEDGERS_PAST_BUMP_THRESHOLD: u32 = LEDGER_BUMP_EXTEND - 5_000;
+
+/// A registry address whose 32-byte contract id is `byte` repeated.
+fn vector_contract(env: &Env, byte: u8) -> Address {
+    let strkey = match byte {
+        0x00 => "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        0x01 => "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526",
+        0x02 => "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ",
+        0xc0 => "CDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBKN4",
+        0xff => "CD7777777777777777777777777777777777777777777777777767GY",
+        _ => panic!("no vector strkey for {byte:#x}"),
+    };
+    Address::from_str(env, strkey)
+}
+
+#[test]
+fn test_usage_attestation_message_matches_documented_canonical_vector() {
+    let env = Env::default();
+    let contract = vector_contract(&env, 0xc0);
+    let lease_id = 1u64;
+    let service_id = 0x0102_0304_0506_0708u64;
+    let verified_calls = 0x0a0b_0c0du32;
+    let valid_until = 0x1112_1314_1516_1718u64;
+
+    let message = crate::usage_attestation_message(
+        &env,
+        &contract,
+        lease_id,
+        service_id,
+        verified_calls,
+        valid_until,
+    );
+    let mut expected = std::vec::Vec::from(&b"keylease/usage-attestation/v2"[..]);
+    expected.extend_from_slice(&[0xc0u8; 32]);
+    expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    expected.extend_from_slice(&[10, 11, 12, 13]);
+    expected.extend_from_slice(&[17, 18, 19, 20, 21, 22, 23, 24]);
+    assert_eq!(message, Bytes::from_slice(&env, &expected));
+    assert_eq!(message.len() as usize, ATTESTATION_MESSAGE_LEN);
+    assert_eq!(ATTESTATION_MESSAGE_LEN, 89);
+}
+
+#[test]
+fn test_usage_attestation_message_pins_zero_and_max_width_big_endian() {
+    let env = Env::default();
+    assert_eq!(ATTESTATION_MESSAGE_LEN, 89);
+
+    // All-zero fields still take their full fixed width, in big-endian order.
+    let zero = usage_attestation_message(&env, &vector_contract(&env, 0), 0, 0, 0, 0);
+    let mut expected_zero = std::vec::Vec::from(&b"keylease/usage-attestation/v2"[..]);
+    expected_zero.extend_from_slice(&[0u8; 32 + 8 + 8 + 4 + 8]);
+    assert_eq!(zero, Bytes::from_slice(&env, &expected_zero));
+    assert_eq!(zero.len() as usize, ATTESTATION_MESSAGE_LEN);
+
+    // Maximum-width fields are all 0xff, so no width or sign bit is lost.
+    let max = usage_attestation_message(
+        &env,
+        &vector_contract(&env, 0xff),
+        u64::MAX,
+        u64::MAX,
+        u32::MAX,
+        u64::MAX,
+    );
+    let mut expected_max = std::vec::Vec::from(&b"keylease/usage-attestation/v2"[..]);
+    expected_max.extend_from_slice(&[0xffu8; 32 + 8 + 8 + 4 + 8]);
+    assert_eq!(max, Bytes::from_slice(&env, &expected_max));
+    assert_eq!(max.len() as usize, ATTESTATION_MESSAGE_LEN);
+}
+
+#[test]
+fn test_usage_attestation_message_differs_per_contract() {
+    let env = Env::default();
+    let a = usage_attestation_message(&env, &vector_contract(&env, 1), 1, 1, 1, 1);
+    let b = usage_attestation_message(&env, &vector_contract(&env, 2), 1, 1, 1, 1);
+    assert_ne!(a, b);
+}
+
+// ---------------------------------------------------------------------------
+// Shared hostile SEP-41 test token helper (test-only; excluded from release Wasm)
+// ---------------------------------------------------------------------------
+//
+// `HostileToken` is a parameterized SEP-41-shaped test token supporting two
+// adversarial modes in one reusable contract:
+//
+// 1. **Fee-on-transfer** (`set_fee_bps(fee_bps)`): deducts `amount * fee_bps / 10_000`
+//    from the recipient credit while debiting the full `amount` from the sender,
+//    verifying that the registry rejects short transfers atomically with
+//    `Error::InvalidTokenBehavior`.
+// 2. **Re-entrancy** (`arm_reentry(registry, target)`): on the next `transfer`,
+//    disarms itself and invokes the configured `ReentryTarget` on `registry`
+//    before completing the balance move, recording whether the re-entrant call
+//    was rejected (`blocked()`).
+//
+// Because `test.rs` is compiled only under `#[cfg(test)]`, none of this helper
+// ships in the release Wasm artifact.
+
+/// Configurable re-entrant callback invoked by [`HostileToken::transfer`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReentryTarget {
+    /// Re-enter `settle_lease(provider, lease_id, 0)`.
+    SettleLease(Address, u64),
+    /// Re-enter `finalize_settlement(lease_id)`.
+    FinalizeSettlement(u64),
+    /// Re-enter `revoke_expired_lease(consumer, lease_id)`.
+    RevokeExpiredLease(Address, u64),
+    /// Re-enter `approve_early_cancel(provider, lease_id, verified_calls)`.
+    ApproveEarlyCancellation(Address, u64, u32),
+}
+
+#[contracttype]
+#[derive(Clone)]
+enum HostileTokenKey {
+    Registry,
+    Target,
+    Armed,
+    Blocked,
+    ReentryError,
+    ReentryRecipient,
+    FeeBps,
+    Balance(Address),
+}
+
+/// Error codes returned by [`HostileToken`].
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum HostileTokenError {
+    /// The source account does not hold enough tokens.
+    InsufficientBalance = 1,
+    /// An amount was zero or negative where a positive amount is required.
+    InvalidAmount = 2,
+    /// A balance would not fit in `i128` after the operation.
+    Overflow = 3,
+}
+
+/// Parameterized hostile SEP-41 test token supporting fee-on-transfer and
+/// configurable single-shot re-entrancy hooks.
+#[contract]
+pub struct HostileToken;
+
+#[contractimpl]
+impl HostileToken {
+    /// Configure a fee-on-transfer rate in basis points (`0..=10_000`).
+    pub fn set_fee_bps(env: Env, fee_bps: u32) {
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::FeeBps, &fee_bps);
+    }
+
+    /// Arm a single-shot re-entrant call to `target` on `registry` during the
+    /// next `transfer`.
+    pub fn arm_reentry(env: Env, registry: Address, target: ReentryTarget) {
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::Registry, &registry);
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::Target, &target);
+        env.storage().instance().set(&HostileTokenKey::Armed, &true);
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::Blocked, &false);
+        env.storage()
+            .instance()
+            .remove(&HostileTokenKey::ReentryError);
+        env.storage()
+            .instance()
+            .remove(&HostileTokenKey::ReentryRecipient);
+    }
+
+    /// Arm the callback for a particular transfer destination, allowing a
+    /// test to separately exercise each payout, fee and refund leg.
+    pub fn arm_reentry_to(env: Env, registry: Address, target: ReentryTarget, recipient: Address) {
+        Self::arm_reentry(env.clone(), registry, target);
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::ReentryRecipient, &recipient);
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let balance = read_hostile_balance(&env, &to);
+        let balance = balance.checked_add(amount).unwrap();
+        env.storage()
+            .persistent()
+            .set(&HostileTokenKey::Balance(to), &balance);
+    }
+
+    pub fn balance(env: Env, id: Address) -> i128 {
+        read_hostile_balance(&env, &id)
+    }
+
+    pub fn transfer(
+        env: Env,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<(), HostileTokenError> {
+        from.require_auth();
+        if amount <= 0 {
+            return Err(HostileTokenError::InvalidAmount);
+        }
+
+        let armed: bool = env
+            .storage()
+            .instance()
+            .get(&HostileTokenKey::Armed)
+            .unwrap_or(false);
+        let recipient: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&HostileTokenKey::ReentryRecipient);
+        if armed && recipient.as_ref().is_none_or(|recipient| recipient == &to) {
+            // Disarm so the attack is attempted exactly once per transfer.
+            env.storage()
+                .instance()
+                .set(&HostileTokenKey::Armed, &false);
+
+            let registry: Address = env
+                .storage()
+                .instance()
+                .get(&HostileTokenKey::Registry)
+                .unwrap();
+            let target: ReentryTarget = env
+                .storage()
+                .instance()
+                .get(&HostileTokenKey::Target)
+                .unwrap();
+
+            let client = KeyLeaseRegistryClient::new(&env, &registry);
+            let blocked = match target {
+                ReentryTarget::SettleLease(provider, lease_id) => {
+                    client.try_settle_lease(&provider, &lease_id, &0).is_err()
+                }
+                ReentryTarget::FinalizeSettlement(lease_id) => {
+                    let result = client.try_finalize_settlement(&lease_id);
+                    if let Err(Ok(err)) = &result {
+                        env.storage()
+                            .instance()
+                            .set(&HostileTokenKey::ReentryError, &(*err as u32));
+                    }
+                    matches!(
+                        result,
+                        Err(Err(soroban_sdk::InvokeError::Abort))
+                            | Err(Ok(Error::SettlementFinalized))
+                    )
+                }
+                ReentryTarget::RevokeExpiredLease(consumer, lease_id) => {
+                    let result = client.try_revoke_expired_lease(&consumer, &lease_id);
+                    if let Err(Ok(err)) = &result {
+                        env.storage()
+                            .instance()
+                            .set(&HostileTokenKey::ReentryError, &(*err as u32));
+                    }
+                    result.is_err()
+                }
+                ReentryTarget::ApproveEarlyCancellation(provider, lease_id, verified_calls) => {
+                    let result =
+                        client.try_approve_early_cancel(&provider, &lease_id, &verified_calls);
+                    if let Err(Ok(err)) = &result {
+                        env.storage()
+                            .instance()
+                            .set(&HostileTokenKey::ReentryError, &(*err as u32));
+                    }
+                    matches!(
+                        result,
+                        Err(Err(soroban_sdk::InvokeError::Abort))
+                            | Err(Ok(Error::LeaseAlreadySettled))
+                    )
+                }
+            };
+            env.storage()
+                .instance()
+                .set(&HostileTokenKey::Blocked, &blocked);
+        }
+
+        move_hostile_balance(&env, &from, &to, amount)
+    }
+
+    /// The contract error code the last armed re-entrant call returned, if it
+    /// was rejected by the registry itself rather than by the host.
+    pub fn reentry_error(env: Env) -> Option<u32> {
+        env.storage().instance().get(&HostileTokenKey::ReentryError)
+    }
+
+    /// Returns `true` if the last armed re-entrant call was rejected.
+    pub fn blocked(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&HostileTokenKey::Blocked)
+            .unwrap_or(false)
+    }
+}
+
+fn read_hostile_balance(env: &Env, id: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&HostileTokenKey::Balance(id.clone()))
+        .unwrap_or(0)
+}
+
+fn move_hostile_balance(
+    env: &Env,
+    from: &Address,
+    to: &Address,
+    amount: i128,
+) -> Result<(), HostileTokenError> {
+    let from_balance = read_hostile_balance(env, from);
+    if from_balance < amount {
+        return Err(HostileTokenError::InsufficientBalance);
+    }
+    let fee_bps: u32 = env
+        .storage()
+        .instance()
+        .get(&HostileTokenKey::FeeBps)
+        .unwrap_or(0);
+    let fee = amount
+        .checked_mul(i128::from(fee_bps))
+        .ok_or(HostileTokenError::Overflow)?
+        / 10_000;
+    let received = amount - fee;
+
+    let to_balance = read_hostile_balance(env, to);
+    let new_to_balance = to_balance
+        .checked_add(received)
+        .ok_or(HostileTokenError::Overflow)?;
+    env.storage().persistent().set(
+        &HostileTokenKey::Balance(from.clone()),
+        &(from_balance - amount),
+    );
+    env.storage()
+        .persistent()
+        .set(&HostileTokenKey::Balance(to.clone()), &new_to_balance);
+    Ok(())
+}
+
+struct HostileCtx<'a> {
+    registry: KeyLeaseRegistryClient<'a>,
+    token: HostileTokenClient<'a>,
+    admin: Address,
+    provider: Address,
+    consumer: Address,
+}
+
+impl HostileCtx<'_> {
+    fn registry_id(&self) -> Address {
+        self.registry.address.clone()
+    }
+}
+
+/// Deploy a [`HostileToken`] and registry, wire them together, and fund the consumer.
+fn setup_hostile(env: &Env) -> (HostileCtx<'_>, u64) {
+    env.mock_all_auths();
+    let admin = Address::generate(env);
+    let provider = Address::generate(env);
+    let consumer = Address::generate(env);
+
+    let token_id = env.register(HostileToken, ());
+    let token = HostileTokenClient::new(env, &token_id);
+
+    let registry_id = env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(env, &registry_id);
+    registry.init(&admin);
+    registry.set_token(&admin, &token_id);
+    token.mint(&consumer, &FUNDING);
+
+    let service_id = registry.register_service(&provider, &RATE, &endpoint_hash(env));
+    (
+        HostileCtx {
+            registry,
+            token,
+            admin,
+            provider,
+            consumer,
+        },
+        service_id,
+    )
+}
 
 struct Ctx<'a> {
     registry: KeyLeaseRegistryClient<'a>,
@@ -101,6 +490,17 @@ fn registry_views_report_missing_configuration_until_set() {
     assert_eq!(registry.get_token(), token_id);
 }
 
+/// A test-only contract that is not a token: it exports no `balance` method,
+/// so the `set_token` SEP-41 probe must reject it.
+#[contract]
+pub struct NotAToken;
+
+#[contractimpl]
+impl NotAToken {
+    /// Dummy entry point so the contract is a valid Soroban contract.
+    pub fn ping(_env: Env) {}
+}
+
 /// Ready-to-use registry: initialized, token configured, consumer funded and
 /// one active service registered.
 ///
@@ -160,6 +560,7 @@ fn test_init_configures_admin_and_token() {
     assert_eq!(ctx.registry.get_token(), ctx.token.address);
     assert_eq!(ctx.registry.service_count(), 0);
     assert_eq!(ctx.registry.lease_count(), 0);
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
 }
 
 #[test]
@@ -246,6 +647,66 @@ fn test_set_token_is_a_noop_when_unchanged() {
     let ttl_after = env.as_contract(&registry_id, || env.storage().instance().get_ttl());
     assert_eq!(ttl_after, ttl_before);
     assert_eq!(ctx.registry.get_token(), ctx.token.address);
+}
+
+#[test]
+fn test_set_token_rejects_registry_self_reference() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let registry_id = ctx.registry_id();
+    let token_before = ctx.registry.get_token();
+
+    assert_eq!(
+        ctx.registry.try_set_token(&ctx.admin, &registry_id),
+        Err(Ok(Error::InvalidToken))
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "rejected self-reference must not emit an event"
+    );
+    assert_eq!(ctx.registry.get_token(), token_before);
+}
+
+#[test]
+fn test_set_token_rejects_non_token_contract() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let registry_id = env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(&env, &registry_id);
+    registry.init(&admin);
+
+    let not_token = env.register(NotAToken, ());
+    assert_eq!(
+        registry.try_set_token(&admin, &not_token),
+        Err(Ok(Error::InvalidTokenInterface))
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "failed token probe must not emit an event"
+    );
+    assert_eq!(registry.try_get_token(), Err(Ok(Error::TokenNotSet)));
+}
+
+#[test]
+fn test_set_token_accepts_mock_token_and_sac() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let registry_id = env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(&env, &registry_id);
+    registry.init(&admin);
+
+    let mock_id = env.register(MockToken, ());
+    MockTokenClient::new(&env, &mock_id).init(&admin);
+    registry.set_token(&admin, &mock_id);
+    assert_eq!(registry.get_token(), mock_id);
+
+    let sac_id = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    registry.set_token(&admin, &sac_id);
+    assert_eq!(registry.get_token(), sac_id);
 }
 
 #[test]
@@ -396,6 +857,133 @@ fn test_set_service_active_is_idempotent_and_announces_every_call() {
 }
 
 #[test]
+fn test_retire_service_is_provider_only_and_idempotent_with_a_view_event() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let registry_id = ctx.registry_id();
+    let event = ServiceRetired {
+        service_id,
+        schema_version: EVENT_SCHEMA_VERSION,
+        provider: ctx.provider.clone(),
+    };
+    let impostor = Address::generate(&env);
+
+    assert_eq!(
+        ctx.registry.try_retire_service(&impostor, &service_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    ctx.registry.retire_service(&ctx.provider, &service_id);
+    assert_single_event(&env, &registry_id, &event);
+    assert!(ctx.registry.is_service_retired(&service_id));
+    assert!(!ctx.registry.get_service(&service_id).is_active);
+
+    // Retrying after a lost response is safe and confirms the one-way state.
+    ctx.registry.retire_service(&ctx.provider, &service_id);
+    assert_single_event(&env, &registry_id, &event);
+    assert!(ctx.registry.is_service_retired(&service_id));
+}
+
+#[test]
+fn test_retired_service_rejects_all_configuration_and_new_leases() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    ctx.registry.retire_service(&ctx.provider, &service_id);
+
+    assert_eq!(
+        ctx.registry
+            .try_set_service_active(&ctx.provider, &service_id, &true),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_active(&ctx.provider, &service_id, &false),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_update_service(&ctx.provider, &service_id, &RATE, &endpoint_hash(&env)),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&ctx.provider, &service_id, &None),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestors(&ctx.provider, &service_id, &None),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_limits(&ctx.provider, &service_id, &20, &3_600),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_create_lease(&ctx.consumer, &service_id, &10, &3_600),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(ctx.registry.lease_count(), 0);
+}
+
+#[test]
+fn test_retirement_preserves_every_existing_lease_lifecycle() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let settled = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let challenged = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let finalized = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let cancelled = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let revoked = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+
+    ctx.registry.retire_service(&ctx.provider, &service_id);
+    ctx.registry.settle_lease(&ctx.provider, &settled, &10);
+    ctx.registry.request_early_cancel(&ctx.consumer, &cancelled);
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &cancelled, &4);
+    assert!(ctx.registry.get_lease(&cancelled).settled);
+
+    env.ledger().set_timestamp(1_100);
+    ctx.registry.settle_lease(&ctx.provider, &challenged, &5);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &challenged, &evidence_hash(&env));
+    assert_eq!(
+        ctx.registry.get_settlement(&challenged).state,
+        SettlementState::Challenged
+    );
+
+    ctx.registry.settle_lease(&ctx.provider, &finalized, &10);
+    finalize_after_challenge_window(&env, &ctx, &finalized);
+    assert_eq!(
+        ctx.registry.get_settlement(&finalized).state,
+        SettlementState::Finalized
+    );
+
+    let expiry = ctx.registry.get_lease(&revoked).expires_at;
+    env.ledger().set_timestamp(expiry + GRACE);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &revoked);
+    assert_eq!(
+        ctx.registry.get_lease_bundle(&revoked).status,
+        LeaseStatus::Revoked
+    );
+}
+
+#[test]
 fn test_update_service_is_provider_only() {
     let env = Env::default();
     let ctx = setup(&env);
@@ -460,6 +1048,66 @@ fn test_update_service_preserves_existing_lease_rate() {
         200 * 10,
         "new lease uses new rate"
     );
+}
+
+#[test]
+fn test_update_service_rejects_unknown_service() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    assert_eq!(
+        ctx.registry
+            .try_update_service(&ctx.provider, &404, &250, &endpoint_hash(&env)),
+        Err(Ok(Error::ServiceNotFound))
+    );
+}
+
+#[test]
+fn test_update_service_rejects_rate_above_max() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+
+    assert_eq!(
+        ctx.registry.try_update_service(
+            &ctx.provider,
+            &service_id,
+            &(MAX_RATE_PER_CALL + 1),
+            &endpoint_hash(&env),
+        ),
+        Err(Ok(Error::RateTooHigh))
+    );
+    assert_eq!(ctx.registry.get_service(&service_id).rate_per_call, RATE);
+}
+
+#[test]
+fn test_update_service_does_not_change_existing_lease_payout() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Raise the rate after the lease was funded.
+    ctx.registry
+        .update_service(&ctx.provider, &service_id, &250, &endpoint_hash(&env));
+
+    // Settlement must use the original agreed rate, not the new one.
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &4);
+    let settlement = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(settlement.payout, RATE * 4);
+    assert_eq!(settlement.refund, RATE * 6);
+
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        FUNDING - RATE * 10 + RATE * 6
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
 }
 
 #[test]
@@ -857,6 +1505,630 @@ fn test_lease_written_before_created_at_still_reads_and_settles() {
     assert!(settled.settled);
     assert_eq!(settled.used_calls, 4);
     assert_eq!(settled.created_at, 0);
+}
+
+#[test]
+fn test_reference_hash_round_trips_and_is_emitted() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let reference = BytesN::from_array(&env, &[7u8; 32]);
+
+    let lease_id = ctx.registry.create_lease_with_reference(
+        &ctx.consumer,
+        &service_id,
+        &10,
+        &3_600,
+        &reference,
+    );
+
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseCreated {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            service_id,
+            consumer: ctx.consumer.clone(),
+            allocated_calls: 10,
+            expires_at: 4_600,
+            locked_deposit: RATE * 10,
+            rate_per_call: RATE,
+            reference_hash: reference.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).reference_hash, reference);
+
+    // The plain entry point reports the all-zero absent value.
+    let plain_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    assert_eq!(
+        ctx.registry.get_lease(&plain_id).reference_hash,
+        BytesN::from_array(&env, &[0u8; 32])
+    );
+}
+
+#[test]
+fn test_delegate_can_create_lease_for_with_reference() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let delegate = Address::generate(&env);
+    let reference = BytesN::from_array(&env, &[9u8; 32]);
+
+    let lease_id = ctx.registry.create_lease_for_with_reference(
+        &delegate,
+        &ctx.consumer,
+        &service_id,
+        &10,
+        &3_600,
+        &reference,
+    );
+
+    let lease = ctx.registry.get_lease(&lease_id);
+    assert_eq!(lease.consumer, ctx.consumer);
+    assert_eq!(lease.reference_hash, reference);
+    assert_eq!(ctx.token.balance(&delegate), 0);
+}
+
+#[test]
+fn test_lease_written_before_reference_hash_reads_zero_reference() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Rewrite in both pre-reference shapes: with and without `created_at`.
+    let stored = ctx.registry.get_lease(&lease_id);
+    let registry_id = ctx.registry_id();
+    env.as_contract(&registry_id, || {
+        crate::storage::save_pre_reference_lease_for_test(&env, &stored);
+    });
+    let legacy = ctx.registry.get_lease(&lease_id);
+    assert_eq!(legacy.created_at, 1_000);
+    assert_eq!(legacy.reference_hash, BytesN::from_array(&env, &[0u8; 32]));
+
+    env.as_contract(&registry_id, || {
+        crate::storage::save_legacy_lease_for_test(&env, &stored);
+    });
+    let oldest = ctx.registry.get_lease(&lease_id);
+    assert_eq!(oldest.created_at, 0);
+    assert_eq!(oldest.reference_hash, BytesN::from_array(&env, &[0u8; 32]));
+}
+
+#[test]
+fn test_fee_on_transfer_deposit_is_rejected_atomically() {
+    let env = Env::default();
+    let (ctx, service_id) = setup_hostile(&env);
+    ctx.token.set_fee_bps(&1_000);
+
+    assert_eq!(
+        ctx.registry
+            .try_create_lease(&ctx.consumer, &service_id, &10, &3_600),
+        Err(Ok(Error::InvalidTokenBehavior))
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    assert_eq!(ctx.registry.lease_count(), 0);
+}
+
+#[test]
+fn test_fee_on_transfer_payout_is_rejected_atomically() {
+    let env = Env::default();
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
+    ctx.token.set_fee_bps(&1_000);
+
+    env.ledger()
+        .set_timestamp(ctx.registry.get_settlement(&lease_id).challengeable_until);
+    assert_eq!(
+        ctx.registry.try_finalize_settlement(&lease_id),
+        Err(Ok(Error::InvalidTokenBehavior))
+    );
+
+    // The failed transaction reverted every write and token movement.
+    assert_eq!(
+        ctx.registry.get_settlement(&lease_id).state,
+        SettlementState::Pending
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+    assert_eq!(ctx.token.balance(&ctx.provider), 0);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 10);
+}
+
+#[test]
+fn test_fee_on_transfer_refund_is_rejected_atomically() {
+    let env = Env::default();
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &0);
+    ctx.token.set_fee_bps(&1_000);
+
+    env.ledger()
+        .set_timestamp(ctx.registry.get_settlement(&lease_id).challengeable_until);
+    assert_eq!(
+        ctx.registry.try_finalize_settlement(&lease_id),
+        Err(Ok(Error::InvalidTokenBehavior))
+    );
+
+    assert_eq!(
+        ctx.registry.get_settlement(&lease_id).state,
+        SettlementState::Pending
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 10);
+}
+
+#[test]
+fn test_fee_on_transfer_revocation_refund_is_rejected_atomically() {
+    let env = Env::default();
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.token.set_fee_bps(&1_000);
+
+    env.ledger().set_timestamp(4_600 + GRACE + 1);
+    assert_eq!(
+        ctx.registry
+            .try_revoke_expired_lease(&ctx.consumer, &lease_id),
+        Err(Ok(Error::InvalidTokenBehavior))
+    );
+
+    assert!(!ctx.registry.get_lease(&lease_id).settled);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 10);
+}
+
+#[test]
+fn test_calculate_protocol_fee_boundaries() {
+    use crate::calculate_protocol_fee as fee;
+
+    assert_eq!(fee(0, MAX_PROTOCOL_FEE_BPS), Ok(0));
+    assert_eq!(fee(i128::MAX, 0), Ok(0));
+    for (earned, expected) in [
+        (9_999, 0),
+        (10_000, 1),
+        (10_001, 1),
+        (19_999, 1),
+        (20_000, 2),
+    ] {
+        assert_eq!(fee(earned, 1), Ok(expected));
+    }
+    assert_eq!(fee(9, MAX_PROTOCOL_FEE_BPS), Ok(0));
+    assert_eq!(fee(10, MAX_PROTOCOL_FEE_BPS), Ok(1));
+    assert_eq!(fee(10_000, MAX_PROTOCOL_FEE_BPS), Ok(1_000));
+    assert_eq!(fee(1, MAX_PROTOCOL_FEE_BPS + 1), Err(Error::FeeTooHigh));
+    assert_eq!(fee(-1, 1), Err(Error::Overflow));
+    assert_eq!(fee(i128::MIN, 0), Err(Error::Overflow));
+}
+
+#[test]
+fn test_calculate_protocol_fee_matches_wide_integer_floor() {
+    let env = Env::default();
+    let denominator = soroban_sdk::U256::from_u128(&env, 10_000);
+    // Include products that overflow i128 but fit in a 256-bit reference
+    // integer; the oracle multiplies directly instead of splitting the amount.
+    for earned in [
+        0,
+        1,
+        9,
+        10,
+        99,
+        9_999,
+        10_000,
+        10_001,
+        123_456_789,
+        i128::MAX / 2,
+        i128::MAX - 10_001,
+        i128::MAX - 1,
+        i128::MAX,
+    ] {
+        for bps in [0, 1, 2, 17, 250, 999, 1_000] {
+            let expected = soroban_sdk::U256::from_u128(&env, earned as u128)
+                .mul(&soroban_sdk::U256::from_u128(&env, bps as u128))
+                .div(&denominator)
+                .to_u128()
+                .unwrap();
+            assert_eq!(
+                crate::calculate_protocol_fee(earned, bps),
+                Ok(i128::try_from(expected).unwrap()),
+                "{earned}, {bps}"
+            );
+        }
+    }
+    for i in 0..=1000i128 {
+        let earned = i * i * 97 + i;
+        let bps = (i % 1001) as u32;
+        assert_eq!(
+            crate::calculate_protocol_fee(earned, bps),
+            Ok(earned * i128::from(bps) / 10_000)
+        );
+    }
+}
+
+#[test]
+fn test_protocol_fee_splits_the_provider_payout() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(recipient.clone()));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+
+    // 25% of the 600 earned is withheld; the unused 400 stays the consumer's.
+    let settlement = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(settlement.payout, 585);
+    assert_eq!(settlement.refund, 400);
+
+    // Finalize directly so the emitted event is still the latest invocation.
+    env.ledger().set_timestamp(settlement.challengeable_until);
+    ctx.registry.finalize_settlement(&lease_id);
+
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseSettled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            provider: ctx.provider.clone(),
+            verified_calls: 6,
+            payout: 585,
+            protocol_fee: 15,
+            refund: 400,
+        },
+    );
+
+    assert_eq!(ctx.token.balance(&ctx.provider), 585);
+    assert_eq!(ctx.token.balance(&recipient), 15);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - 600);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+#[test]
+fn test_protocol_fee_is_capped_at_ten_percent() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &MAX_PROTOCOL_FEE_BPS, &Some(recipient.clone()));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+
+    assert_eq!(ctx.token.balance(&ctx.provider), 540);
+    assert_eq!(ctx.token.balance(&recipient), 60);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - 600);
+}
+
+#[test]
+fn test_protocol_fee_rounds_down_to_zero() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = ctx
+        .registry
+        .register_service(&ctx.provider, &1, &endpoint_hash(&env));
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &MAX_PROTOCOL_FEE_BPS, &Some(recipient.clone()));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+    env.ledger().set_timestamp(1_000);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &1);
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+
+    assert_eq!(ctx.token.balance(&ctx.provider), 1);
+    assert_eq!(ctx.token.balance(&recipient), 0);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - 1);
+}
+
+#[test]
+fn test_set_protocol_fee_rejects_invalid_configuration() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let recipient = Address::generate(&env);
+
+    assert_eq!(
+        ctx.registry.try_set_protocol_fee(
+            &ctx.admin,
+            &(MAX_PROTOCOL_FEE_BPS + 1),
+            &Some(recipient.clone())
+        ),
+        Err(Ok(Error::FeeTooHigh))
+    );
+    assert_eq!(
+        ctx.registry.try_set_protocol_fee(&ctx.admin, &1, &None),
+        Err(Ok(Error::FeeRecipientNotSet))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_protocol_fee(&ctx.admin, &1, &Some(ctx.registry_id())),
+        Err(Ok(Error::InvalidFeeRecipient))
+    );
+
+    let impostor = Address::generate(&env);
+    assert_eq!(
+        ctx.registry
+            .try_set_protocol_fee(&impostor, &1, &Some(recipient)),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
+}
+
+#[test]
+fn test_set_protocol_fee_emits_event_and_can_be_cleared() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let recipient = Address::generate(&env);
+
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(recipient.clone()));
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ProtocolFeeSet {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin: ctx.admin.clone(),
+            fee_bps: 250,
+            fee_recipient: Some(recipient.clone()),
+        },
+    );
+    assert_eq!(
+        ctx.registry.get_protocol_fee(),
+        (250, Some(recipient.clone()))
+    );
+
+    ctx.registry.set_protocol_fee(&ctx.admin, &0, &None);
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
+}
+
+#[test]
+fn test_protocol_fee_is_locked_when_settlement_is_proposed() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let first_recipient = Address::generate(&env);
+    let second_recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(first_recipient.clone()));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+
+    ctx.registry.set_protocol_fee(
+        &ctx.admin,
+        &MAX_PROTOCOL_FEE_BPS,
+        &Some(second_recipient.clone()),
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+
+    assert_eq!(ctx.token.balance(&ctx.provider), 585);
+    assert_eq!(ctx.token.balance(&first_recipient), 15);
+    assert_eq!(ctx.token.balance(&second_recipient), 0);
+}
+
+#[test]
+fn test_protocol_fee_change_after_proposal_keeps_locked_fee_and_applies_to_new_settlements() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let first_recipient = Address::generate(&env);
+    let second_recipient = Address::generate(&env);
+    env.ledger().set_timestamp(1_000);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(first_recipient.clone()));
+
+    // Settlement A is proposed under 250 bps to the first recipient.
+    let first_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &first_lease, &6);
+
+    // Move to 1000 bps and a different recipient before A is finalized.
+    ctx.registry.set_protocol_fee(
+        &ctx.admin,
+        &MAX_PROTOCOL_FEE_BPS,
+        &Some(second_recipient.clone()),
+    );
+    finalize_after_challenge_window(&env, &ctx, &first_lease);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseSettled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id: first_lease,
+            provider: ctx.provider.clone(),
+            verified_calls: 6,
+            payout: 585,
+            protocol_fee: 15,
+            refund: 400,
+        },
+    );
+
+    // A still pays the fee locked at proposal time and announces that amount.
+    assert_eq!(ctx.token.balance(&ctx.provider), 585);
+    assert_eq!(ctx.token.balance(&first_recipient), 15);
+    assert_eq!(ctx.token.balance(&second_recipient), 0);
+
+    // A settlement proposed after the change uses configuration B instead.
+    let second_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_601 + 3_600);
+    ctx.registry.settle_lease(&ctx.provider, &second_lease, &4);
+    finalize_after_challenge_window(&env, &ctx, &second_lease);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseSettled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id: second_lease,
+            provider: ctx.provider.clone(),
+            verified_calls: 4,
+            payout: 360,
+            protocol_fee: 40,
+            refund: 600,
+        },
+    );
+
+    // Earned 400: 40 goes to the new recipient at 1000 bps, 360 to the provider.
+    assert_eq!(ctx.token.balance(&ctx.provider), 585 + 360);
+    assert_eq!(ctx.token.balance(&first_recipient), 15);
+    assert_eq!(ctx.token.balance(&second_recipient), 40);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        FUNDING - 1_000 - 1_000 + 400 + 600
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+#[test]
+fn test_fee_recipient_change_after_proposal_keeps_locked_recipient() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let first_recipient = Address::generate(&env);
+    let second_recipient = Address::generate(&env);
+    env.ledger().set_timestamp(1_000);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(first_recipient.clone()));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+
+    // Only the recipient changes; the rate stays at 250 bps.
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(second_recipient.clone()));
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseSettled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            provider: ctx.provider.clone(),
+            verified_calls: 6,
+            payout: 585,
+            protocol_fee: 15,
+            refund: 400,
+        },
+    );
+
+    assert_eq!(ctx.token.balance(&ctx.provider), 585);
+    assert_eq!(ctx.token.balance(&first_recipient), 15);
+    assert_eq!(ctx.token.balance(&second_recipient), 0);
+}
+
+#[test]
+fn test_revoked_lease_pays_no_protocol_fee() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &MAX_PROTOCOL_FEE_BPS, &Some(recipient.clone()));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_600 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_id);
+
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+    assert_eq!(ctx.token.balance(&recipient), 0);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+#[test]
+fn test_upheld_challenge_refunds_the_withheld_fee() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(recipient.clone()));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+    ctx.registry.challenge_settlement(
+        &ctx.consumer,
+        &lease_id,
+        &BytesN::from_array(&env, &[9u8; 32]),
+    );
+    ctx.registry.resolve_challenge(&ctx.admin, &lease_id, &true);
+
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+    assert_eq!(ctx.token.balance(&ctx.provider), 0);
+    assert_eq!(ctx.token.balance(&recipient), 0);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+
+    let settlement = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(settlement.payout, 0);
+    assert_eq!(settlement.refund, RATE * 10);
+    assert_eq!(settlement.state, SettlementState::Finalized);
+}
+
+#[test]
+fn test_rejected_challenge_pays_the_locked_fee() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(recipient.clone()));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+    ctx.registry.challenge_settlement(
+        &ctx.consumer,
+        &lease_id,
+        &BytesN::from_array(&env, &[9u8; 32]),
+    );
+    ctx.registry
+        .resolve_challenge(&ctx.admin, &lease_id, &false);
+
+    assert_eq!(ctx.token.balance(&ctx.provider), 585);
+    assert_eq!(ctx.token.balance(&recipient), 15);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - 600);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
 }
 
 #[test]
@@ -1489,6 +2761,88 @@ fn test_services_for_provider_is_a_view() {
     assert!(env.events().all().events().is_empty());
 }
 
+#[test]
+fn test_leases_for_consumer_lists_in_order_and_follows_transfers() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let first = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+    let second = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+    let third = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+
+    let first_page = ctx.registry.leases_for_consumer(&ctx.consumer, &0, &2);
+    assert_eq!(
+        first_page.lease_ids,
+        Vec::from_slice(&env, &[first, second])
+    );
+    assert_eq!(first_page.next, 2);
+    assert!(!first_page.done);
+    let last_page = ctx
+        .registry
+        .leases_for_consumer(&ctx.consumer, &first_page.next, &2);
+    assert_eq!(last_page.lease_ids, Vec::from_slice(&env, &[third]));
+    assert_eq!(last_page.next, 3);
+    assert!(last_page.done);
+
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .transfer_lease(&ctx.consumer, &second, &recipient);
+    let former_owner = ctx.registry.leases_for_consumer(&ctx.consumer, &0, &10);
+    assert_eq!(
+        former_owner.lease_ids,
+        Vec::from_slice(&env, &[first, third])
+    );
+    let new_owner = ctx.registry.leases_for_consumer(&recipient, &0, &10);
+    assert_eq!(new_owner.lease_ids, Vec::from_slice(&env, &[second]));
+}
+
+#[test]
+fn test_leases_for_consumer_handles_unknown_owners_and_bounds_pages() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let stranger = Address::generate(&env);
+    let empty = ctx.registry.leases_for_consumer(&stranger, &0, &10);
+    assert!(empty.lease_ids.is_empty());
+    assert_eq!(empty.next, 0);
+    assert!(empty.done);
+
+    assert_eq!(
+        ctx.registry.try_leases_for_consumer(&ctx.consumer, &0, &0),
+        Err(Ok(Error::InvalidLimit))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_leases_for_consumer(&ctx.consumer, &0, &(MAX_PAGE_SIZE + 1)),
+        Err(Ok(Error::InvalidLimit))
+    );
+}
+
+#[test]
+fn test_leases_for_consumer_does_not_extend_index_ttl() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+    let index_key = DataKey::ConsumerLeases(ctx.consumer.clone());
+
+    let now = env.ledger().sequence();
+    env.ledger()
+        .set_sequence_number(now + LEDGERS_PAST_BUMP_THRESHOLD);
+    let before = persistent_ttl(&env, &ctx.registry_id(), &index_key);
+    assert!(before < LEDGER_BUMP_THRESHOLD);
+
+    ctx.registry
+        .leases_for_consumer(&ctx.consumer, &0, &MAX_PAGE_SIZE);
+    assert_eq!(persistent_ttl(&env, &ctx.registry_id(), &index_key), before);
+}
+
 // ---------------------------------------------------------------------------
 // Settlement
 // ---------------------------------------------------------------------------
@@ -1575,6 +2929,7 @@ fn test_zero_call_settlement_after_expiry_refunds_entire_deposit() {
             provider: ctx.provider.clone(),
             verified_calls: 0,
             payout: 0,
+            protocol_fee: 0,
             refund: deposit,
         },
     );
@@ -2168,6 +3523,7 @@ fn test_delegate_can_create_lease_for_consumer() {
         expires_at: 4_600,
         locked_deposit: RATE * 10,
         rate_per_call: RATE,
+        reference_hash: BytesN::from_array(&env, &[0u8; 32]),
     };
     let delegated = LeaseDelegated {
         lease_id,
@@ -2427,6 +3783,7 @@ fn test_smallest_lease_round_trip() {
             provider: ctx.provider.clone(),
             verified_calls: 1,
             payout: 1,
+            protocol_fee: 0,
             refund: 0,
         },
     );
@@ -2549,6 +3906,7 @@ fn test_lease_status_of_separates_revocation_from_settlement() {
         expires_at: 4_600,
         locked_deposit: RATE * 10,
         settled,
+        reference_hash: BytesN::from_array(&env, &[0u8; 32]),
     };
 
     assert_eq!(
@@ -2647,6 +4005,79 @@ fn test_settle_after_revoke_is_rejected() {
         ctx.registry.service_stats(&service_id),
         ServiceStats::zero()
     );
+}
+
+#[test]
+fn test_revoked_lease_rejects_every_later_state_change() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+
+    env.ledger().set_timestamp(1_100 + GRACE);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_id);
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Revoked);
+    assert_eq!(ctx.registry.remaining_calls(&lease_id), 0);
+    assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
+
+    let attestation = UsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 10,
+        valid_until: env.ledger().timestamp(),
+        signature: BytesN::from_array(&env, &[0; 64]),
+    };
+    macro_rules! assert_rejected_without_event {
+        ($attempt:expr, $error:expr, $name:literal) => {{
+            assert_eq!($attempt, Err(Ok($error)), $name);
+            assert!(
+                env.events()
+                    .all()
+                    .filter_by_contract(&ctx.registry_id())
+                    .events()
+                    .is_empty(),
+                "{} emitted an event for a rejected revoked-lease operation",
+                $name
+            );
+        }};
+    }
+
+    assert_rejected_without_event!(
+        ctx.registry.try_settle_lease(&ctx.provider, &lease_id, &10),
+        Error::LeaseAlreadySettled,
+        "settle_lease"
+    );
+    assert_rejected_without_event!(
+        ctx.registry
+            .try_settle_lease_attested(&ctx.provider, &lease_id, &10, &attestation,),
+        Error::AttestorNotConfigured,
+        "settle_lease_attested"
+    );
+    assert_rejected_without_event!(
+        ctx.registry
+            .try_transfer_lease(&ctx.consumer, &lease_id, &Address::generate(&env),),
+        Error::LeaseNotTransferable,
+        "transfer_lease"
+    );
+    assert_rejected_without_event!(
+        ctx.registry
+            .try_request_early_cancel(&ctx.consumer, &lease_id),
+        Error::LeaseAlreadySettled,
+        "request_early_cancel"
+    );
+    assert_rejected_without_event!(
+        ctx.registry
+            .try_challenge_settlement(&ctx.consumer, &lease_id, &evidence_hash(&env)),
+        Error::SettlementNotFound,
+        "challenge_settlement"
+    );
+
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Revoked);
+    assert_eq!(ctx.registry.remaining_calls(&lease_id), 0);
+    assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
 }
 
 #[test]
@@ -3065,6 +4496,7 @@ fn test_lease_lifecycle_emits_events() {
             expires_at: 4_600,
             locked_deposit: RATE * 10,
             rate_per_call: RATE,
+            reference_hash: BytesN::from_array(&env, &[0u8; 32]),
         },
     );
 
@@ -3097,6 +4529,7 @@ fn test_lease_lifecycle_emits_events() {
             provider: ctx.provider.clone(),
             verified_calls: 6,
             payout: RATE * 6,
+            protocol_fee: 0,
             refund: RATE * 4,
         },
     );
@@ -3204,6 +4637,7 @@ fn test_create_then_settle_events_are_ordered() {
             expires_at: 4_600,
             locked_deposit: RATE * 10,
             rate_per_call: RATE,
+            reference_hash: BytesN::from_array(&env, &[0u8; 32]),
         },
         &LeaseSettlementProposed {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -3239,6 +4673,7 @@ fn test_create_then_revoke_events_are_ordered() {
             expires_at: 1_100,
             locked_deposit: RATE * 10,
             rate_per_call: RATE,
+            reference_hash: BytesN::from_array(&env, &[0u8; 32]),
         },
     );
 
@@ -3270,7 +4705,7 @@ fn test_version_matches_contract_metadata() {
 
     assert_eq!(
         ctx.registry.version(),
-        soroban_sdk::String::from_str(&env, "0.3.0")
+        soroban_sdk::String::from_str(&env, "0.4.0")
     );
 }
 
@@ -3297,6 +4732,30 @@ fn test_propose_upgrade_records_hash_and_execution_ledger() {
     let pending = ctx.registry.get_pending_upgrade().expect("pending upgrade");
     assert_eq!(pending.new_wasm_hash, new_wasm_hash);
     assert_eq!(pending.execute_after, 1_000 + UPGRADE_DELAY_SECS);
+}
+
+#[test]
+fn test_propose_upgrade_rejects_all_zero_hash() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, _service_id) = setup_with_service(&env);
+    let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
+
+    assert_eq!(
+        ctx.registry.try_propose_upgrade(&ctx.admin, &zero_hash),
+        Err(Ok(Error::InvalidWasmHash))
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "rejected zero hash must not emit an event"
+    );
+    assert!(ctx.registry.get_pending_upgrade().is_none());
+
+    // A real hash still occupies the pending slot after the rejection.
+    let nonzero_hash = BytesN::from_array(&env, &[1u8; 32]);
+    ctx.registry.propose_upgrade(&ctx.admin, &nonzero_hash);
+    let pending = ctx.registry.get_pending_upgrade().expect("pending upgrade");
+    assert_eq!(pending.new_wasm_hash, nonzero_hash);
 }
 
 #[test]
@@ -3667,105 +5126,175 @@ fn test_escrow_runs_on_the_stellar_asset_contract() {
 // Re-entrancy hardening (checks-effects-interactions)
 // ---------------------------------------------------------------------------
 
-#[contracttype]
-#[derive(Clone)]
-enum ReentryKey {
-    Registry,
-    Provider,
-    LeaseId,
-    Armed,
-    Blocked,
-}
-
-/// A hostile SEP-41-shaped token that re-enters `settle_lease` from `transfer`.
-///
-/// It never moves value; it only records whether the re-entrant settlement was
-/// rejected. With checks-effects-interactions the second attempt must fail with
-/// `LeaseAlreadySettled` before any payout is attempted.
-#[contract]
-pub struct ReentrantToken;
-
-#[contractimpl]
-impl ReentrantToken {
-    pub fn arm(env: Env, registry: Address, provider: Address, lease_id: u64) {
-        env.storage()
-            .instance()
-            .set(&ReentryKey::Registry, &registry);
-        env.storage()
-            .instance()
-            .set(&ReentryKey::Provider, &provider);
-        env.storage()
-            .instance()
-            .set(&ReentryKey::LeaseId, &lease_id);
-        env.storage().instance().set(&ReentryKey::Armed, &true);
-        env.storage().instance().set(&ReentryKey::Blocked, &false);
-    }
-
-    pub fn transfer(env: Env, _from: Address, _to: Address, _amount: i128) {
-        let armed: bool = env
-            .storage()
-            .instance()
-            .get(&ReentryKey::Armed)
-            .unwrap_or(false);
-        if !armed {
-            return;
-        }
-
-        // Disarm so the attack is attempted exactly once per settlement.
-        env.storage().instance().set(&ReentryKey::Armed, &false);
-
-        let registry: Address = env.storage().instance().get(&ReentryKey::Registry).unwrap();
-        let provider: Address = env.storage().instance().get(&ReentryKey::Provider).unwrap();
-        let lease_id: u64 = env.storage().instance().get(&ReentryKey::LeaseId).unwrap();
-
-        let client = KeyLeaseRegistryClient::new(&env, &registry);
-        let blocked = client.try_settle_lease(&provider, &lease_id, &0).is_err();
-        env.storage().instance().set(&ReentryKey::Blocked, &blocked);
-    }
-
-    pub fn blocked(env: Env) -> bool {
-        env.storage()
-            .instance()
-            .get(&ReentryKey::Blocked)
-            .unwrap_or(false)
-    }
-}
-
 #[test]
 fn test_reentrant_token_cannot_settle_a_lease_twice() {
     let env = Env::default();
-    env.mock_all_auths();
     env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
 
-    let admin = Address::generate(&env);
-    let provider = Address::generate(&env);
-    let consumer = Address::generate(&env);
-
-    let token_id = env.register(ReentrantToken, ());
-    let token_client = ReentrantTokenClient::new(&env, &token_id);
-
-    let registry_id = env.register(KeyLeaseRegistry, ());
-    let registry = KeyLeaseRegistryClient::new(&env, &registry_id);
-    registry.init(&admin);
-    registry.set_token(&admin, &token_id);
-
-    let service_id = registry.register_service(&provider, &RATE, &endpoint_hash(&env));
-    let lease_id = registry.create_lease(&consumer, &service_id, &10, &3_600);
-
-    token_client.arm(&registry_id, &provider, &lease_id);
+    ctx.token.arm_reentry(
+        &ctx.registry_id(),
+        &ReentryTarget::SettleLease(ctx.provider.clone(), lease_id),
+    );
     env.ledger().set_timestamp(4_601);
-    registry.settle_lease(&provider, &lease_id, &10);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
 
     // Proposing moves no funds; the re-entrant token is exercised when the
     // settlement is finalized.
     env.ledger().set_timestamp(4_601 + CHALLENGE_WINDOW_SECS);
-    registry.finalize_settlement(&lease_id);
+    ctx.registry.finalize_settlement(&lease_id);
 
     assert!(
-        token_client.blocked(),
-        "re-entrant finalize_settlement should have been rejected"
+        ctx.token.blocked(),
+        "re-entrant settle_lease should have been rejected"
     );
-    assert!(registry.get_lease(&lease_id).settled);
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+}
+
+/// Each distinct transfer leg attempts the callback. Soroban rejects live
+/// re-entry at the host boundary; a subsequent direct call must also hit the
+/// contract's explicit finalized-state guard.
+#[test]
+fn test_reentrant_token_cannot_finalize_settlement_twice() {
+    for leg in 0..3 {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let (ctx, service_id) = setup_hostile(&env);
+        let fee_recipient = Address::generate(&env);
+        ctx.registry.set_protocol_fee(
+            &ctx.admin,
+            &MAX_PROTOCOL_FEE_BPS,
+            &Some(fee_recipient.clone()),
+        );
+        let lease_id = ctx
+            .registry
+            .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+        env.ledger().set_timestamp(4_601);
+        ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+        let settlement = ctx.registry.get_settlement(&lease_id);
+        let recipient = [&ctx.provider, &fee_recipient, &ctx.consumer][leg];
+        ctx.token.arm_reentry_to(
+            &ctx.registry_id(),
+            &ReentryTarget::FinalizeSettlement(lease_id),
+            recipient,
+        );
+        env.ledger().set_timestamp(settlement.challengeable_until);
+        ctx.registry.finalize_settlement(&lease_id);
+        assert!(
+            ctx.token.blocked(),
+            "callback on leg {leg} was not rejected"
+        );
+        assert_eq!(
+            ctx.token.reentry_error(),
+            None,
+            "the host rejects live re-entry"
+        );
+        let fee = RATE * 6 / 10;
+        let payout = RATE * 6 - fee;
+        assert_eq!(ctx.token.balance(&ctx.provider), payout);
+        assert_eq!(ctx.token.balance(&fee_recipient), fee);
+        assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 6);
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+        assert_eq!(
+            ctx.registry.get_settlement(&lease_id).state,
+            SettlementState::Finalized
+        );
+        assert_eq!(
+            ctx.registry.service_stats(&service_id),
+            ServiceStats {
+                settled_leases: 1,
+                settled_calls: 6,
+                total_payout: payout,
+            }
+        );
+        assert_eq!(
+            ctx.registry.try_finalize_settlement(&lease_id),
+            Err(Ok(Error::SettlementFinalized))
+        );
+        assert_eq!(ctx.token.balance(&ctx.provider), payout);
+        assert_eq!(ctx.token.balance(&fee_recipient), fee);
+        assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 6);
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    }
+}
+
+#[test]
+fn test_reentrant_token_cannot_revoke_expired_lease_twice() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    ctx.token.arm_reentry(
+        &ctx.registry_id(),
+        &ReentryTarget::RevokeExpiredLease(ctx.consumer.clone(), lease_id),
+    );
+    env.ledger().set_timestamp(4_600 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_id);
+
+    assert!(
+        ctx.token.blocked(),
+        "re-entrant revoke_expired_lease should have been rejected"
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+/// Independently attack the provider payout and consumer refund. The host
+/// rejects the callback before executing registry code, while the direct
+/// repeat verifies the contract-level LeaseAlreadySettled guard.
+#[test]
+fn test_reentrant_token_cannot_approve_early_cancel_twice() {
+    for leg in 0..2 {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let (ctx, service_id) = setup_hostile(&env);
+        let lease_id = ctx
+            .registry
+            .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+        ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+        let recipient = [&ctx.provider, &ctx.consumer][leg];
+        ctx.token.arm_reentry_to(
+            &ctx.registry_id(),
+            &ReentryTarget::ApproveEarlyCancellation(ctx.provider.clone(), lease_id, 4),
+            recipient,
+        );
+        ctx.registry
+            .approve_early_cancel(&ctx.provider, &lease_id, &4);
+        assert!(
+            ctx.token.blocked(),
+            "callback on leg {leg} was not rejected"
+        );
+        assert_eq!(
+            ctx.token.reentry_error(),
+            None,
+            "the host rejects live re-entry"
+        );
+        assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Settled);
+        assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+        assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 4);
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+        let stats = ServiceStats {
+            settled_leases: 1,
+            settled_calls: 4,
+            total_payout: RATE * 4,
+        };
+        assert_eq!(ctx.registry.service_stats(&service_id), stats);
+        assert_eq!(
+            ctx.registry
+                .try_approve_early_cancel(&ctx.provider, &lease_id, &4),
+            Err(Ok(Error::LeaseAlreadySettled))
+        );
+        assert_eq!(ctx.registry.service_stats(&service_id), stats);
+        assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+        assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 4);
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3797,7 +5326,7 @@ fn assert_events_are_versioned(env: &Env, registry: &Address) {
     for event in all.filter_by_contract(registry).events() {
         assert_eq!(
             wire_schema_version(env, event),
-            Some(1),
+            Some(2),
             "registry event without the published payload version: {:?}",
             event.body
         );
@@ -3824,12 +5353,17 @@ fn test_service_and_lease_events_are_versioned() {
     let ctx = setup(&env);
     let registry_id = ctx.registry_id();
 
-    // `set_token` is repeatable, so EscrowTokenSet is reachable without a
-    // second registry deployment.
-    let placeholder = Address::generate(&env);
+    // The configuration setters are repeatable, so EscrowTokenSet and
+    // ProtocolFeeSet are reachable without a second registry deployment.
+    let placeholder = env.register(MockToken, ());
     ctx.registry.set_token(&ctx.admin, &placeholder);
     assert_events_are_versioned(&env, &registry_id);
     ctx.registry.set_token(&ctx.admin, &ctx.token.address);
+
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(Address::generate(&env)));
+    assert_events_are_versioned(&env, &registry_id);
+    ctx.registry.set_protocol_fee(&ctx.admin, &0, &None);
 
     let service_id = register_default_service(&env, &ctx);
     assert_events_are_versioned(&env, &registry_id);
@@ -3897,7 +5431,7 @@ fn test_schema_version_is_payload_only_topics_stay_put() {
 
 /// Indexers filter by `lease_created` plus `lease_id`, so the topic order and
 /// every payload key are part of the public interface. Pin both against the
-/// wire XDR: exactly two topics, and exactly the six lease fields plus
+/// wire XDR: exactly two topics, and exactly the seven lease fields plus
 /// `schema_version` in the payload.
 #[test]
 fn test_lease_created_event_topics_and_payload_are_exact() {
@@ -3937,10 +5471,10 @@ fn test_lease_created_event_topics_and_payload_are_exact() {
     let data = Val::try_from_val(&env, &body.data).unwrap();
     let payload = Map::<Symbol, Val>::try_from_val(&env, &data).unwrap();
 
-    // Six lease fields plus the schema version, and nothing else: an indexer
-    // decoding by key must see exactly this map. Reading all seven documented
-    // keys out of a seven-key map also proves no extra field is present.
-    assert_eq!(payload.len(), 7);
+    // Seven lease fields plus the schema version, and nothing else: an indexer
+    // decoding by key must see exactly this map. Reading all eight documented
+    // keys out of an eight-key map also proves no extra field is present.
+    assert_eq!(payload.len(), 8);
     let field = |name: &str| payload.get(Symbol::new(&env, name)).unwrap();
     assert_eq!(
         u32::try_from_val(&env, &field("schema_version")).unwrap(),
@@ -3970,6 +5504,11 @@ fn test_lease_created_event_topics_and_payload_are_exact() {
         i128::try_from_val(&env, &field("rate_per_call")).unwrap(),
         service_rate,
         "payload carries the service rate snapshot"
+    );
+    assert_eq!(
+        BytesN::<32>::try_from_val(&env, &field("reference_hash")).unwrap(),
+        BytesN::from_array(&env, &[0u8; 32]),
+        "plain create_lease reports the absent reference"
     );
 
     // The values the map carries are the created lease's terms, not defaults.
@@ -4003,6 +5542,183 @@ fn last_invocation(env: &Env) -> (u32, u32, i64) {
         resources.write_entries,
         fee.persistent_entry_rent,
     )
+}
+
+/// Compare each bundled value with its established individual view and ensure
+/// the bundle invocation itself writes nothing or charges any persistent rent.
+fn assert_lease_bundle(
+    env: &Env,
+    ctx: &Ctx<'_>,
+    lease_id: u64,
+    status: LeaseStatus,
+    remaining: u32,
+    balance: i128,
+    settlement_state: Option<SettlementState>,
+) {
+    let bundle = ctx.registry.get_lease_bundle(&lease_id);
+    assert_eq!(last_invocation(env), (0, 0, 0));
+    assert_eq!(bundle.lease, ctx.registry.get_lease(&lease_id));
+    assert_eq!(bundle.status, status);
+    assert_eq!(bundle.status, ctx.registry.lease_status(&lease_id));
+    assert_eq!(bundle.remaining_calls, remaining);
+    assert_eq!(
+        bundle.remaining_calls,
+        ctx.registry.remaining_calls(&lease_id)
+    );
+    assert_eq!(bundle.locked_balance, balance);
+    assert_eq!(
+        bundle.locked_balance,
+        ctx.registry.locked_balance(&lease_id)
+    );
+    match settlement_state {
+        Some(state) => {
+            let settlement = ctx.registry.get_settlement(&lease_id);
+            assert_eq!(settlement.state, state);
+            assert_eq!(bundle.settlement, crate::BundleSettlement::Some(settlement));
+        }
+        None => {
+            assert_eq!(
+                ctx.registry.try_get_settlement(&lease_id),
+                Err(Ok(Error::SettlementNotFound))
+            );
+            assert_eq!(bundle.settlement, crate::BundleSettlement::None);
+        }
+    }
+}
+
+#[test]
+fn test_lease_bundle_matches_individual_views_across_lifecycle() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &MAX_PROTOCOL_FEE_BPS, &Some(recipient));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let revoked = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+
+    // The bundle is permissionless, even with auth mocking disabled.
+    env.set_auths(&[]);
+    assert_lease_bundle(
+        &env,
+        &ctx,
+        lease_id,
+        LeaseStatus::Active,
+        10,
+        RATE * 10,
+        None,
+    );
+    assert_eq!(
+        ctx.registry.try_get_lease_bundle(&999),
+        Err(Ok(Error::LeaseNotFound))
+    );
+    env.ledger().set_timestamp(1_100);
+    assert_lease_bundle(
+        &env,
+        &ctx,
+        lease_id,
+        LeaseStatus::Expired,
+        0,
+        RATE * 10,
+        None,
+    );
+
+    env.mock_all_auths();
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+    // Match the established locked_balance view's net payout + refund (the
+    // separately stored fee is deliberately not part of its return value).
+    let locked = RATE * 10 - RATE * 6 / 10;
+    assert_lease_bundle(
+        &env,
+        &ctx,
+        lease_id,
+        LeaseStatus::Settled,
+        0,
+        locked,
+        Some(SettlementState::Pending),
+    );
+    ctx.registry.challenge_settlement(
+        &ctx.consumer,
+        &lease_id,
+        &BytesN::from_array(&env, &[1; 32]),
+    );
+    assert_lease_bundle(
+        &env,
+        &ctx,
+        lease_id,
+        LeaseStatus::Settled,
+        0,
+        locked,
+        Some(SettlementState::Challenged),
+    );
+    ctx.registry
+        .resolve_challenge(&ctx.admin, &lease_id, &false);
+    assert_lease_bundle(
+        &env,
+        &ctx,
+        lease_id,
+        LeaseStatus::Settled,
+        0,
+        0,
+        Some(SettlementState::Finalized),
+    );
+
+    env.ledger().set_timestamp(1_100 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &revoked);
+    assert_lease_bundle(&env, &ctx, revoked, LeaseStatus::Revoked, 0, 0, None);
+}
+
+#[test]
+fn test_lease_bundle_never_bumps_pending_settlement_or_fee_ttl() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &MAX_PROTOCOL_FEE_BPS, &Some(recipient));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
+
+    let registry_id = ctx.registry_id();
+    let lease_key = DataKey::Lease(lease_id);
+    let settlement_key = DataKey::Settlement(lease_id);
+    let fee_key = DataKey::SettlementFee(lease_id);
+    // A persisted settlement can outlive a short lease's normal TTL. Align the
+    // lease horizon in this fixture to probe the bundle at the settlement's
+    // actual bump threshold without archiving the lease first.
+    env.as_contract(&registry_id, || {
+        env.storage()
+            .persistent()
+            .extend_ttl(&lease_key, LEDGER_BUMP_EXTEND, LEDGER_BUMP_EXTEND);
+    });
+    advance_until_bump_is_due(&env, LEDGER_BUMP_EXTEND);
+    let keys = [lease_key, settlement_key, fee_key];
+    let before = keys
+        .each_ref()
+        .map(|key| persistent_ttl(&env, &registry_id, key));
+    assert!(before
+        .iter()
+        .all(|ttl| *ttl > 0 && *ttl < LEDGER_BUMP_THRESHOLD));
+    let instance_before = instance_ttl(&env, &registry_id);
+    let bundle = ctx.registry.get_lease_bundle(&lease_id);
+    assert_eq!(last_invocation(&env), (0, 0, 0));
+    assert_eq!(bundle.status, LeaseStatus::Settled);
+    assert!(matches!(
+        bundle.settlement,
+        crate::BundleSettlement::Some(_)
+    ));
+    assert_eq!(
+        keys.each_ref()
+            .map(|key| persistent_ttl(&env, &registry_id, key)),
+        before
+    );
+    assert_eq!(instance_ttl(&env, &registry_id), instance_before);
 }
 
 #[test]
@@ -4134,6 +5850,210 @@ fn test_bump_service_rejects_an_unknown_service() {
         ctx.registry.try_bump_service(&404),
         Err(Ok(Error::ServiceNotFound))
     );
+}
+
+#[test]
+fn test_bump_services_extends_all_and_is_atomic_on_error() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let s1 = register_default_service(&env, &ctx);
+    let s2 = register_default_service(&env, &ctx);
+
+    advance_until_bump_is_due(&env, LEDGER_BUMP_EXTEND);
+
+    // Empty batch is rejected without writing.
+    assert_eq!(
+        ctx.registry.try_bump_services(&soroban_sdk::vec![&env]),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+    let (bumps, writes, _) = last_invocation(&env);
+    assert_eq!(bumps, 0);
+    assert_eq!(writes, 0);
+
+    // Duplicate id rejects the whole batch without bumping s1.
+    assert_eq!(
+        ctx.registry
+            .try_bump_services(&soroban_sdk::vec![&env, s1, s1]),
+        Err(Ok(Error::DuplicateServiceId))
+    );
+    let (bumps, writes, _) = last_invocation(&env);
+    assert_eq!(bumps, 0);
+    assert_eq!(writes, 0);
+
+    // Unknown id rejects the whole batch without bumping s1.
+    assert_eq!(
+        ctx.registry
+            .try_bump_services(&soroban_sdk::vec![&env, s1, 404]),
+        Err(Ok(Error::ServiceNotFound))
+    );
+    let (bumps, writes, _) = last_invocation(&env);
+    assert_eq!(bumps, 0);
+    assert_eq!(writes, 0);
+
+    // Valid batch extends both services in one call.
+    ctx.registry.bump_services(&soroban_sdk::vec![&env, s1, s2]);
+    let (bumps, _, _) = last_invocation(&env);
+    assert_eq!(bumps, 2, "bump_services must extend every service in batch");
+}
+
+#[test]
+fn test_bump_services_enforces_max_batch_limit() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let mut max_ids = soroban_sdk::Vec::new(&env);
+    for _ in 0..crate::MAX_BUMP_BATCH {
+        max_ids.push_back(register_default_service(&env, &ctx));
+    }
+    let extra_id = register_default_service(&env, &ctx);
+
+    advance_until_bump_is_due(&env, LEDGER_BUMP_EXTEND);
+
+    // One over the limit is rejected with zero bumps.
+    let mut oversized = max_ids.clone();
+    oversized.push_back(extra_id);
+    assert_eq!(
+        ctx.registry.try_bump_services(&oversized),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+    let (bumps, writes, _) = last_invocation(&env);
+    assert_eq!(bumps, 0);
+    assert_eq!(writes, 0);
+
+    // Exactly MAX_BUMP_BATCH succeeds and bumps every service.
+    ctx.registry.bump_services(&max_ids);
+    let (bumps, _, _) = last_invocation(&env);
+    assert_eq!(bumps, crate::MAX_BUMP_BATCH);
+}
+
+#[test]
+fn test_service_limits_defaults_set_clear_and_quote_create_parity() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let delegate = Address::generate(&env);
+
+    // Unset defaults are (0, 0) and allow leasing up to protocol caps.
+    assert_eq!(
+        ctx.registry.get_service_limits(&service_id),
+        crate::ServiceLimits {
+            max_calls: 0,
+            max_duration_secs: 0,
+        }
+    );
+    assert!(ctx
+        .registry
+        .try_quote_lease(&service_id, &500, &crate::MAX_LEASE_DURATION_SECS)
+        .is_ok());
+
+    // Non-provider cannot set limits.
+    let outsider = Address::generate(&env);
+    assert_eq!(
+        ctx.registry
+            .try_set_service_limits(&outsider, &service_id, &100, &3_600),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // Protocol-wide max duration remains the hard ceiling.
+    assert_eq!(
+        ctx.registry.try_set_service_limits(
+            &ctx.provider,
+            &service_id,
+            &100,
+            &(crate::MAX_LEASE_DURATION_SECS + 1)
+        ),
+        Err(Ok(Error::DurationTooLong))
+    );
+
+    // Provider sets both limits; exact bounds succeed on quote, create_lease, and create_lease_for.
+    ctx.registry
+        .set_service_limits(&ctx.provider, &service_id, &50, &3_600);
+    assert_eq!(
+        ctx.registry.get_service_limits(&service_id),
+        crate::ServiceLimits {
+            max_calls: 50,
+            max_duration_secs: 3_600,
+        }
+    );
+
+    let quote = ctx.registry.quote_lease(&service_id, &50, &3_600);
+    let l1 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &50, &3_600);
+    assert_eq!(
+        ctx.registry.get_lease(&l1).locked_deposit,
+        quote.locked_deposit
+    );
+    let l2 = ctx
+        .registry
+        .create_lease_for(&delegate, &ctx.consumer, &service_id, &50, &3_600);
+    assert_eq!(ctx.registry.get_lease(&l2).allocated_calls, 50);
+
+    // Exceeding max_calls fails identically across quote_lease, create_lease, and create_lease_for.
+    assert_eq!(
+        ctx.registry.try_quote_lease(&service_id, &51, &3_600),
+        Err(Ok(Error::ServiceLimitExceeded))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_create_lease(&ctx.consumer, &service_id, &51, &3_600),
+        Err(Ok(Error::ServiceLimitExceeded))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_create_lease_for(&delegate, &ctx.consumer, &service_id, &51, &3_600),
+        Err(Ok(Error::ServiceLimitExceeded))
+    );
+
+    // Exceeding max_duration_secs fails identically across all three paths.
+    assert_eq!(
+        ctx.registry.try_quote_lease(&service_id, &50, &3_601),
+        Err(Ok(Error::ServiceLimitExceeded))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_create_lease(&ctx.consumer, &service_id, &50, &3_601),
+        Err(Ok(Error::ServiceLimitExceeded))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_create_lease_for(&delegate, &ctx.consumer, &service_id, &50, &3_601),
+        Err(Ok(Error::ServiceLimitExceeded))
+    );
+
+    // Protocol-wide cap still returns DurationTooLong even when a tighter service cap is set.
+    assert_eq!(
+        ctx.registry
+            .try_quote_lease(&service_id, &10, &(crate::MAX_LEASE_DURATION_SECS + 1)),
+        Err(Ok(Error::DurationTooLong))
+    );
+
+    // Setting max_calls = 0 leaves only max_duration_secs enforced.
+    ctx.registry
+        .set_service_limits(&ctx.provider, &service_id, &0, &3_600);
+    assert!(ctx
+        .registry
+        .try_quote_lease(&service_id, &200, &3_600)
+        .is_ok());
+    assert_eq!(
+        ctx.registry.try_quote_lease(&service_id, &200, &3_601),
+        Err(Ok(Error::ServiceLimitExceeded))
+    );
+
+    // Clearing both limits (0, 0) restores protocol defaults.
+    ctx.registry
+        .set_service_limits(&ctx.provider, &service_id, &0, &0);
+    assert_eq!(
+        ctx.registry.get_service_limits(&service_id),
+        crate::ServiceLimits {
+            max_calls: 0,
+            max_duration_secs: 0,
+        }
+    );
+    assert!(ctx
+        .registry
+        .try_quote_lease(&service_id, &200, &crate::MAX_LEASE_DURATION_SECS)
+        .is_ok());
 }
 
 #[test]
@@ -4282,6 +6202,7 @@ fn lease_expiring_at(env: &Env, expires_at: u64) -> Lease {
         expires_at,
         locked_deposit: RATE,
         settled: false,
+        reference_hash: BytesN::from_array(env, &[0u8; 32]),
     }
 }
 
@@ -4380,6 +6301,143 @@ fn lease_with_proposed_settlement(env: &Env, ctx: &Ctx) -> u64 {
     lease_id
 }
 
+/// Create `count` leases on one service and propose a settlement for each,
+/// leaving ledger time at the proposal moment. Returns the lease ids.
+fn proposed_settlements(env: &Env, ctx: &Ctx, service_id: u64, count: u32) -> Vec<u64> {
+    let mut ids = Vec::new(env);
+    for _ in 0..count {
+        let lease_id = ctx
+            .registry
+            .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+        ids.push_back(lease_id);
+    }
+    env.ledger().set_timestamp(4_601);
+    for lease_id in ids.iter() {
+        ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+    }
+    ids
+}
+
+#[test]
+fn test_finalize_settlements_batch_pays_every_lease_and_emits_each_event() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let ids = proposed_settlements(&env, &ctx, service_id, 3);
+
+    env.ledger().set_timestamp(4_601 + WINDOW);
+    ctx.registry.finalize_settlements(&ids);
+    // Snapshot before any read call overwrites the last-invocation buffer.
+    let emitted = env.events().all().filter_by_contract(&ctx.registry_id());
+
+    // One lease_settled event per lease, in batch order.
+    let mut expected = Vec::new(&env);
+    for lease_id in ids.iter() {
+        let event = LeaseSettled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            provider: ctx.provider.clone(),
+            verified_calls: 6,
+            payout: RATE * 6,
+            protocol_fee: 0,
+            refund: RATE * 4,
+        };
+        expected.push_back((ctx.registry_id(), event.topics(&env), event.data(&env)));
+        assert_eq!(
+            ctx.registry.get_settlement(&lease_id).state,
+            SettlementState::Finalized
+        );
+        assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
+    }
+    assert_eq!(emitted, expected);
+
+    // Conservation: every escrowed stroop left the registry exactly once.
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 18);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 18);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    let stats = ctx.registry.service_stats(&service_id);
+    assert_eq!(stats.settled_leases, 3);
+    assert_eq!(stats.settled_calls, 18);
+    assert_eq!(stats.total_payout, RATE * 18);
+
+    // Re-running the batch cannot pay twice.
+    assert_eq!(
+        ctx.registry.try_finalize_settlements(&ids),
+        Err(Ok(Error::SettlementFinalized))
+    );
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 18);
+}
+
+#[test]
+fn test_finalize_settlements_validates_every_id_before_moving_funds() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let ids = proposed_settlements(&env, &ctx, service_id, 2);
+    let (a, b) = (ids.get(0).unwrap(), ids.get(1).unwrap());
+    // Challenge b so it is invalid even after its window would have closed.
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &b, &endpoint_hash(&env));
+
+    // Still inside the window: a alone is not finalizable yet.
+    assert_eq!(
+        ctx.registry
+            .try_finalize_settlements(&Vec::from_array(&env, [a])),
+        Err(Ok(Error::ChallengeWindowStillOpen))
+    );
+
+    env.ledger().set_timestamp(4_601 + WINDOW);
+    for (batch, error) in [
+        (Vec::new(&env), Error::InvalidBatchSize),
+        (
+            Vec::from_array(&env, [a; crate::MAX_FINALIZE_BATCH as usize + 1]),
+            Error::InvalidBatchSize,
+        ),
+        (Vec::from_array(&env, [a, a]), Error::DuplicateLeaseId),
+        (Vec::from_array(&env, [a, b]), Error::SettlementChallenged),
+        (Vec::from_array(&env, [a, 999]), Error::SettlementNotFound),
+    ] {
+        assert_eq!(
+            ctx.registry.try_finalize_settlements(&batch),
+            Err(Ok(error))
+        );
+        // All-or-nothing: the valid prefix was not paid.
+        assert_eq!(
+            ctx.registry.get_settlement(&a).state,
+            SettlementState::Pending
+        );
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 20);
+        assert_eq!(ctx.token.balance(&ctx.provider), 0);
+    }
+
+    // The valid lease still finalizes on its own afterwards.
+    ctx.registry
+        .finalize_settlements(&Vec::from_array(&env, [a]));
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 6);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+}
+
+#[test]
+fn test_finalize_settlements_accepts_maximum_batch() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let ids = proposed_settlements(&env, &ctx, service_id, crate::MAX_FINALIZE_BATCH);
+
+    env.ledger().set_timestamp(4_601 + WINDOW);
+    ctx.registry.finalize_settlements(&ids);
+
+    assert_eq!(
+        env.events().all().events().len() as u32,
+        crate::MAX_FINALIZE_BATCH
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    assert_eq!(
+        ctx.token.balance(&ctx.provider),
+        RATE * 6 * i128::from(crate::MAX_FINALIZE_BATCH)
+    );
+}
+
 #[test]
 fn test_no_challenge_fast_path() {
     let env = Env::default();
@@ -4452,6 +6510,62 @@ fn test_challenge_window_boundary() {
     );
     ctx.registry.finalize_settlement(&lease_id);
     assert_eq!(ctx.token.balance(&ctx.provider), RATE * 6);
+}
+
+#[test]
+fn test_finalize_settlement_after_cancel_challenge_at_window_boundary() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let lease_id = lease_with_proposed_settlement(&env, &ctx);
+    let proposal = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(proposal.payout, RATE * 6);
+    assert_eq!(proposal.refund, RATE * 4);
+
+    env.ledger().set_timestamp(4_601 + 100);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &lease_id, &evidence_hash(&env));
+    ctx.registry.cancel_challenge(&ctx.consumer, &lease_id);
+
+    let after_cancel = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(after_cancel.state, SettlementState::Pending);
+    assert_eq!(after_cancel.challengeable_until, 4_601 + WINDOW);
+
+    // The original window still has time left, so the consumer can challenge
+    // again and withdraw that challenge too.
+    env.ledger().set_timestamp(4_601 + WINDOW - 1);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &lease_id, &evidence_hash(&env));
+    assert_eq!(
+        ctx.registry.get_settlement(&lease_id).state,
+        SettlementState::Challenged
+    );
+    ctx.registry.cancel_challenge(&ctx.consumer, &lease_id);
+    assert_eq!(
+        ctx.registry.get_settlement(&lease_id).state,
+        SettlementState::Pending
+    );
+
+    // One second before the window closes finalization still fails.
+    assert_eq!(
+        ctx.registry.try_finalize_settlement(&lease_id),
+        Err(Ok(Error::ChallengeWindowStillOpen))
+    );
+    assert_eq!(ctx.registry.locked_balance(&lease_id), RATE * 10);
+
+    // At the boundary finalization succeeds and pays the original proposal.
+    env.ledger().set_timestamp(4_601 + WINDOW);
+    ctx.registry.finalize_settlement(&lease_id);
+    let finalized = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(finalized.state, SettlementState::Finalized);
+    assert_eq!(finalized.payout, RATE * 6);
+    assert_eq!(finalized.refund, RATE * 4);
+    assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 6);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        FUNDING - RATE * 10 + RATE * 4
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
 }
 
 #[test]
@@ -4610,6 +6724,49 @@ fn test_admin_can_reject_challenge() {
 }
 
 #[test]
+fn test_admin_can_resolve_challenge_after_window_closes() {
+    for upheld in [true, false] {
+        let env = Env::default();
+        let ctx = setup(&env);
+        let lease_id = lease_with_proposed_settlement(&env, &ctx);
+        let settlement = ctx.registry.get_settlement(&lease_id);
+
+        env.ledger().set_timestamp(4_601 + 100);
+        ctx.registry
+            .challenge_settlement(&ctx.consumer, &lease_id, &evidence_hash(&env));
+        env.ledger()
+            .set_timestamp(settlement.challengeable_until + 1);
+
+        // A keeper cannot release a challenged split after the deadline.
+        assert_eq!(
+            ctx.registry.try_finalize_settlement(&lease_id),
+            Err(Ok(Error::SettlementChallenged))
+        );
+        assert!(env.events().all().events().is_empty());
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+        assert_eq!(ctx.token.balance(&ctx.provider), 0);
+        assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 10);
+
+        ctx.registry
+            .resolve_challenge(&ctx.admin, &lease_id, &upheld);
+        assert_eq!(
+            ctx.registry.get_settlement(&lease_id).state,
+            SettlementState::Finalized
+        );
+        assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+
+        if upheld {
+            assert_eq!(ctx.token.balance(&ctx.provider), 0);
+            assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+        } else {
+            assert_eq!(ctx.token.balance(&ctx.provider), RATE * 6);
+            assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 6);
+        }
+    }
+}
+
+#[test]
 fn test_resolution_is_admin_only_and_needs_a_challenge() {
     let env = Env::default();
     let ctx = setup(&env);
@@ -4702,6 +6859,7 @@ fn test_challenge_events() {
         provider: ctx.provider.clone(),
         verified_calls: 6,
         payout: RATE * 6,
+        protocol_fee: 0,
         refund: RATE * 4,
     };
     let expected = Vec::from_array(
@@ -5005,6 +7163,92 @@ fn test_early_cancel_after_expiry_is_rejected() {
 }
 
 #[test]
+fn test_early_cancel_approved_after_expiry_resolves_the_revoke_race_once() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let expires_at = 1_100;
+
+    let approved_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let revoked_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+
+    // Both requests are filed before expiry.
+    env.ledger().set_timestamp(expires_at - 1);
+    ctx.registry
+        .request_early_cancel(&ctx.consumer, &approved_lease);
+    ctx.registry
+        .request_early_cancel(&ctx.consumer, &revoked_lease);
+
+    // After expiry but before the grace window elapses, revocation is rejected.
+    env.ledger().set_timestamp(expires_at);
+    assert_eq!(
+        ctx.registry
+            .try_revoke_expired_lease(&ctx.consumer, &approved_lease),
+        Err(Ok(Error::RevokeWindowNotElapsed))
+    );
+    env.ledger().set_timestamp(expires_at + GRACE - 1);
+    assert_eq!(
+        ctx.registry
+            .try_revoke_expired_lease(&ctx.consumer, &revoked_lease),
+        Err(Ok(Error::RevokeWindowNotElapsed))
+    );
+
+    // At the grace boundary the provider approves the first lease. The payout
+    // and refund match the stored rate and the reported calls, and the lease is
+    // settled so the revoke path can no longer claim it.
+    env.ledger().set_timestamp(expires_at + GRACE);
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &approved_lease, &4);
+    let approved = ctx.registry.get_lease(&approved_lease);
+    assert_eq!(approved.used_calls, 4);
+    assert!(approved.settled);
+    assert_eq!(
+        ctx.registry.lease_status(&approved_lease),
+        LeaseStatus::Settled
+    );
+    assert_eq!(ctx.registry.locked_balance(&approved_lease), 0);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    // Both deposits left the consumer; only the approved lease refunded so far.
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        FUNDING - RATE * 20 + RATE * 6
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+    assert_eq!(
+        ctx.registry
+            .try_revoke_expired_lease(&ctx.consumer, &approved_lease),
+        Err(Ok(Error::LeaseAlreadySettled))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel(&ctx.provider, &approved_lease, &4),
+        Err(Ok(Error::LeaseAlreadySettled))
+    );
+
+    // On the second lease the consumer revokes first at the same boundary: the
+    // full deposit returns and approval is refused, so the race resolves once.
+    ctx.registry
+        .revoke_expired_lease(&ctx.consumer, &revoked_lease);
+    assert_eq!(
+        ctx.registry.lease_status(&revoked_lease),
+        LeaseStatus::Revoked
+    );
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel(&ctx.provider, &revoked_lease, &4),
+        Err(Ok(Error::LeaseAlreadySettled))
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 4);
+}
+
+#[test]
 fn test_early_cancel_events() {
     let env = Env::default();
     env.ledger().set_timestamp(1_000);
@@ -5107,6 +7351,44 @@ fn test_transfer_moves_access_and_refund_right() {
     ctx.registry.revoke_expired_lease(&new_consumer, &lease_id);
     assert_eq!(ctx.token.balance(&new_consumer), RATE * 10);
     assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 10);
+}
+
+#[test]
+fn test_transfer_clears_pending_early_cancel_request() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+
+    ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+    ctx.registry
+        .transfer_lease(&ctx.consumer, &lease_id, &new_consumer);
+
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, new_consumer);
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel(&ctx.provider, &lease_id, &2),
+        Err(Ok(Error::CancellationNotRequested))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(
+        ctx.registry
+            .try_reject_early_cancel(&ctx.provider, &lease_id),
+        Err(Ok(Error::CancellationNotRequested))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Active);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+
+    ctx.registry.request_early_cancel(&new_consumer, &lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_request_early_cancel(&ctx.consumer, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
 }
 
 #[test]
@@ -5258,6 +7540,325 @@ fn test_transfer_during_challenge_window_is_blocked() {
     );
 }
 
+#[test]
+fn test_propose_and_accept_lease_transfer_moves_ownership() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+
+    let expires_at = ctx
+        .registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+    assert_eq!(expires_at, 1_000 + LEASE_TRANSFER_WINDOW_SECS);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseTransferProposed {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: ctx.consumer.clone(),
+            to: new_consumer.clone(),
+            expires_at,
+        },
+    );
+
+    // The proposal changes nothing: the current consumer still owns and can
+    // use the lease.
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, ctx.consumer);
+    assert_eq!(ctx.registry.remaining_calls(&lease_id), 10);
+    assert_eq!(
+        ctx.registry.get_pending_lease_transfer(&lease_id),
+        Some(PendingLeaseTransfer {
+            lease_id,
+            from: ctx.consumer.clone(),
+            new_consumer: new_consumer.clone(),
+            proposed_at: 1_000,
+            expires_at,
+        })
+    );
+
+    ctx.registry.accept_lease_transfer(&new_consumer, &lease_id);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseTransferAccepted {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: ctx.consumer.clone(),
+            to: new_consumer.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, new_consumer);
+    assert_eq!(ctx.registry.get_pending_lease_transfer(&lease_id), None);
+
+    env.ledger().set_timestamp(4_600 + GRACE);
+    assert_eq!(
+        ctx.registry
+            .try_revoke_expired_lease(&ctx.consumer, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    ctx.registry.revoke_expired_lease(&new_consumer, &lease_id);
+    assert_eq!(ctx.token.balance(&new_consumer), RATE * 10);
+}
+
+#[test]
+fn test_lease_transfer_proposal_only_recipient_can_accept() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+    let attacker = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+
+    assert_eq!(
+        ctx.registry.try_accept_lease_transfer(&attacker, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&ctx.consumer, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, ctx.consumer);
+    assert!(ctx.registry.get_pending_lease_transfer(&lease_id).is_some());
+}
+
+#[test]
+fn test_lease_transfer_proposal_expires() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+
+    let expires_at = ctx
+        .registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+    env.ledger().set_timestamp(expires_at);
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&new_consumer, &lease_id),
+        Err(Ok(Error::LeaseTransferExpired))
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, ctx.consumer);
+    assert!(ctx.registry.get_pending_lease_transfer(&lease_id).is_some());
+
+    ctx.registry.cancel_lease_transfer(&ctx.consumer, &lease_id);
+    assert_eq!(ctx.registry.get_pending_lease_transfer(&lease_id), None);
+}
+
+#[test]
+fn test_current_consumer_can_cancel_pending_lease_transfer() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+    let attacker = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+
+    assert_eq!(
+        ctx.registry.try_cancel_lease_transfer(&attacker, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_cancel_lease_transfer(&new_consumer, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    ctx.registry.cancel_lease_transfer(&ctx.consumer, &lease_id);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseTransferCanceled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: ctx.consumer.clone(),
+            to: new_consumer.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_pending_lease_transfer(&lease_id), None);
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&new_consumer, &lease_id),
+        Err(Ok(Error::NoPendingLeaseTransfer))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_cancel_lease_transfer(&ctx.consumer, &lease_id),
+        Err(Ok(Error::NoPendingLeaseTransfer))
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, ctx.consumer);
+}
+
+#[test]
+fn test_new_lease_transfer_proposal_replaces_previous() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &first);
+    env.ledger().set_timestamp(2_000);
+    let expires_at = ctx
+        .registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &second);
+    assert_eq!(expires_at, 2_000 + LEASE_TRANSFER_WINDOW_SECS);
+    assert_eq!(
+        ctx.registry
+            .get_pending_lease_transfer(&lease_id)
+            .unwrap()
+            .new_consumer,
+        second
+    );
+
+    assert_eq!(
+        ctx.registry.try_accept_lease_transfer(&first, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    ctx.registry.accept_lease_transfer(&second, &lease_id);
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, second);
+}
+
+#[test]
+fn test_accepted_lease_transfer_cannot_be_replayed() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+    ctx.registry.accept_lease_transfer(&new_consumer, &lease_id);
+
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&new_consumer, &lease_id),
+        Err(Ok(Error::NoPendingLeaseTransfer))
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, new_consumer);
+}
+
+#[test]
+fn test_settlement_and_revocation_clear_pending_lease_transfer() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let settled_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let revoked_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let target = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &settled_lease, &target);
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &revoked_lease, &target);
+
+    // The lease is still the consumer's, so the provider can settle it; the
+    // pending transfer is cleared and can no longer be accepted.
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &settled_lease, &4);
+    assert_eq!(
+        ctx.registry.get_pending_lease_transfer(&settled_lease),
+        None
+    );
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&target, &settled_lease),
+        Err(Ok(Error::NoPendingLeaseTransfer))
+    );
+
+    // Revocation during a pending transfer leaves the proposal inert: the
+    // settled lease rejects acceptance with LeaseNotTransferable, and the
+    // consumer can still cancel the stale proposal.
+    env.ledger().set_timestamp(1_100 + GRACE);
+    ctx.registry
+        .revoke_expired_lease(&ctx.consumer, &revoked_lease);
+    assert!(ctx
+        .registry
+        .get_pending_lease_transfer(&revoked_lease)
+        .is_some());
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&target, &revoked_lease),
+        Err(Ok(Error::LeaseNotTransferable))
+    );
+    assert_eq!(
+        ctx.registry.get_lease(&revoked_lease).consumer,
+        ctx.consumer
+    );
+    ctx.registry
+        .cancel_lease_transfer(&ctx.consumer, &revoked_lease);
+    assert_eq!(
+        ctx.registry.get_pending_lease_transfer(&revoked_lease),
+        None
+    );
+}
+
+#[test]
+fn test_lease_transfer_proposal_rejects_invalid_targets() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let target = Address::generate(&env);
+
+    assert_eq!(
+        ctx.registry
+            .try_propose_lease_transfer(&Address::generate(&env), &lease_id, &target),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_propose_lease_transfer(&ctx.consumer, &lease_id, &ctx.consumer),
+        Err(Ok(Error::InvalidConsumer))
+    );
+
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
+    assert_eq!(
+        ctx.registry
+            .try_propose_lease_transfer(&ctx.consumer, &lease_id, &target),
+        Err(Ok(Error::LeaseNotTransferable))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Id allocation, counters, exact-balance escrow and error ABI
 // ---------------------------------------------------------------------------
@@ -5360,7 +7961,7 @@ fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 44] = [
+const ERROR_ABI: [(u32, Error); 66] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -5405,6 +8006,28 @@ const ERROR_ABI: [(u32, Error); 44] = [
     (42, Error::InvalidAdmin),
     (43, Error::InvalidEndpointHash),
     (44, Error::ContractPaused),
+    (45, Error::InvalidTokenBehavior),
+    (46, Error::FeeTooHigh),
+    (47, Error::FeeRecipientNotSet),
+    (48, Error::InvalidFeeRecipient),
+    (49, Error::InvalidAttestorConfig),
+    (50, Error::InsufficientAttestations),
+    (51, Error::DuplicateAttestorSignature),
+    (52, Error::UnknownAttestor),
+    (53, Error::InvalidAttestorOrder),
+    (54, Error::InvalidBatchSize),
+    (55, Error::DuplicateLeaseId),
+    (56, Error::DuplicateServiceId),
+    (57, Error::ServiceLimitExceeded),
+    (58, Error::InvalidAttestorKey),
+    (59, Error::InvalidWasmHash),
+    (60, Error::InvalidToken),
+    (61, Error::InvalidTokenInterface),
+    (62, Error::NoPendingLeaseTransfer),
+    (63, Error::LeaseTransferExpired),
+    (64, Error::ServiceRetired),
+    (65, Error::EscrowCapExceeded),
+    (66, Error::InvalidEscrowCap),
 ];
 
 #[test]
@@ -5451,6 +8074,15 @@ fn service_ttl(env: &Env, registry_id: &Address, service_id: u64) -> u32 {
         env.storage()
             .persistent()
             .get_ttl(&storage::DataKey::Service(service_id))
+    })
+}
+
+/// Persistent TTL of a lease entry, read from outside the contract.
+fn lease_ttl(env: &Env, registry_id: &Address, lease_id: u64) -> u32 {
+    env.as_contract(registry_id, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&storage::DataKey::Lease(lease_id))
     })
 }
 
@@ -5572,6 +8204,59 @@ fn test_get_services_skips_an_evicted_entry_and_keeps_going() {
 }
 
 #[test]
+fn test_get_leases_skips_an_evicted_entry_and_keeps_going() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    for _ in 0..3 {
+        ctx.registry
+            .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    }
+
+    let registry_id = ctx.registry_id();
+    let horizon = storage::lease_ttl_extend(&env, &ctx.registry.get_lease(&1));
+    env.as_contract(&registry_id, || {
+        env.storage()
+            .persistent()
+            .remove(&storage::DataKey::Lease(2));
+    });
+    advance_until_bump_is_due(&env, horizon);
+    let before = [
+        lease_ttl(&env, &registry_id, 1),
+        lease_ttl(&env, &registry_id, 3),
+    ];
+
+    let first = ctx.registry.get_leases(&1, &2);
+    let first_effects = last_invocation(&env);
+    assert_eq!(first.leases.len(), 1);
+    assert_eq!(first.leases.get(0).unwrap().lease_id, 1);
+    assert_eq!(first.next_start, 3);
+    assert!(!first.done, "a short page is not the end of the catalogue");
+
+    let rest = ctx.registry.get_leases(&first.next_start, &2);
+    let rest_effects = last_invocation(&env);
+    assert_eq!(rest.leases.len(), 1);
+    assert_eq!(rest.leases.get(0).unwrap().lease_id, 3);
+    assert_eq!(rest.next_start, 4);
+    assert!(rest.done);
+
+    for (bumps, writes, rent) in [first_effects, rest_effects] {
+        assert_eq!(bumps, 0, "get_leases extended a storage TTL");
+        assert_eq!(writes, 0, "get_leases wrote the ledger");
+        assert_eq!(rent, 0, "get_leases charged the caller rent");
+    }
+    assert_eq!(lease_ttl(&env, &registry_id, 1), before[0]);
+    assert_eq!(lease_ttl(&env, &registry_id, 3), before[1]);
+
+    // The page skipped the gap; the single lookup still reports it.
+    assert_eq!(
+        ctx.registry.try_get_lease(&2),
+        Err(Ok(Error::LeaseNotFound))
+    );
+    assert_eq!(ctx.registry.lease_count(), 3);
+}
+
+#[test]
 fn test_get_leases_pages_across_services_in_id_order() {
     let env = Env::default();
     let ctx = setup(&env);
@@ -5628,6 +8313,176 @@ fn test_paged_views_extend_no_ttl() {
         );
     }
     assert_eq!(instance_ttl(&env, &registry_id), instance_before);
+}
+
+#[test]
+fn test_every_read_only_view_preserves_all_storage_ttls() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let pending_admin = Address::generate(&env);
+    ctx.registry.propose_admin(&ctx.admin, &pending_admin);
+    ctx.registry
+        .propose_upgrade(&ctx.admin, &BytesN::from_array(&env, &[7; 32]));
+
+    let pending_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry
+        .settle_lease(&ctx.provider, &pending_lease, &10);
+
+    let revoked_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let settled_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry
+        .settle_lease(&ctx.provider, &settled_lease, &10);
+
+    let cancel_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100_000);
+    ctx.registry
+        .request_early_cancel(&ctx.consumer, &cancel_lease);
+
+    env.ledger().set_timestamp(1_000 + CHALLENGE_WINDOW_SECS);
+    ctx.registry.finalize_settlement(&settled_lease);
+    env.ledger().set_timestamp(1_100 + GRACE);
+    ctx.registry
+        .revoke_expired_lease(&ctx.consumer, &revoked_lease);
+    ctx.registry.pause(&ctx.admin);
+
+    let registry_id = ctx.registry_id();
+    let persistent_keys = std::vec![
+        DataKey::Service(service_id),
+        DataKey::ServiceStats(service_id),
+        DataKey::ProviderServices(ctx.provider.clone()),
+        DataKey::Lease(pending_lease),
+        DataKey::Lease(revoked_lease),
+        DataKey::Lease(settled_lease),
+        DataKey::Lease(cancel_lease),
+        DataKey::LeaseRevoked(revoked_lease),
+        DataKey::CancelRequest(cancel_lease),
+        DataKey::Settlement(pending_lease),
+        DataKey::Settlement(settled_lease),
+    ];
+    let views = [
+        "get_admin",
+        "get_pending_admin",
+        "get_token",
+        "get_protocol_fee",
+        "get_pending_upgrade",
+        "version",
+        "service_count",
+        "lease_count",
+        "get_service",
+        "services_for_provider",
+        "get_lease",
+        "quote_lease",
+        "lease_status",
+        "service_stats",
+        "schema_version",
+        "code_schema_version",
+        "remaining_calls",
+        "get_settlement",
+        "is_paused",
+        "locked_balance",
+        "get_services",
+        "get_leases",
+    ];
+
+    for view in views {
+        let instance_before = instance_ttl(&env, &registry_id);
+        let persistent_before: std::vec::Vec<u32> = persistent_keys
+            .iter()
+            .map(|key| persistent_ttl(&env, &registry_id, key))
+            .collect();
+
+        match view {
+            "get_admin" => {
+                ctx.registry.get_admin();
+            }
+            "get_pending_admin" => {
+                ctx.registry.get_pending_admin();
+            }
+            "get_token" => {
+                ctx.registry.get_token();
+            }
+            "get_protocol_fee" => {
+                ctx.registry.get_protocol_fee();
+            }
+            "get_pending_upgrade" => {
+                ctx.registry.get_pending_upgrade();
+            }
+            "version" => {
+                ctx.registry.version();
+            }
+            "service_count" => {
+                ctx.registry.service_count();
+            }
+            "lease_count" => {
+                ctx.registry.lease_count();
+            }
+            "get_service" => {
+                ctx.registry.get_service(&service_id);
+            }
+            "services_for_provider" => {
+                ctx.registry.services_for_provider(&ctx.provider, &0, &10);
+            }
+            "get_lease" => {
+                ctx.registry.get_lease(&pending_lease);
+            }
+            "quote_lease" => {
+                ctx.registry.quote_lease(&service_id, &1, &60);
+            }
+            "lease_status" => {
+                ctx.registry.lease_status(&revoked_lease);
+            }
+            "service_stats" => {
+                ctx.registry.service_stats(&service_id);
+            }
+            "schema_version" => {
+                ctx.registry.schema_version();
+            }
+            "code_schema_version" => {
+                ctx.registry.code_schema_version();
+            }
+            "remaining_calls" => {
+                ctx.registry.remaining_calls(&pending_lease);
+            }
+            "get_settlement" => {
+                ctx.registry.get_settlement(&pending_lease);
+            }
+            "is_paused" => {
+                ctx.registry.is_paused();
+            }
+            "locked_balance" => {
+                ctx.registry.locked_balance(&pending_lease);
+            }
+            "get_services" => {
+                ctx.registry.get_services(&1, &MAX_PAGE_SIZE);
+            }
+            "get_leases" => {
+                ctx.registry.get_leases(&1, &MAX_PAGE_SIZE);
+            }
+            _ => panic!("unhandled read-only view: {view}"),
+        }
+
+        assert_eq!(
+            instance_ttl(&env, &registry_id),
+            instance_before,
+            "{view} changed the instance TTL"
+        );
+        for (key, before) in persistent_keys.iter().zip(persistent_before) {
+            assert_eq!(
+                persistent_ttl(&env, &registry_id, key),
+                before,
+                "{view} changed TTL for {key:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5716,6 +8571,21 @@ fn assert_state_changes_stopped(env: &Env, ctx: &Ctx, service_id: u64, lease_id:
     };
     assert_eq!(
         r.try_settle_lease_attested(&ctx.provider, &lease_id, &1, &attestation),
+        Err(Ok(err))
+    );
+    assert_eq!(
+        r.try_set_service_attestors(&ctx.provider, &service_id, &None),
+        Err(Ok(err))
+    );
+    let threshold_attestation = ThresholdUsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 1,
+        valid_until: 0,
+        signatures: Vec::new(env),
+    };
+    assert_eq!(
+        r.try_settle_lease_threshold_attested(&ctx.provider, &lease_id, &1, &threshold_attestation),
         Err(Ok(err))
     );
 }
@@ -6013,7 +8883,7 @@ fn test_admin_transfer_moves_every_admin_right() {
     let env = Env::default();
     let ctx = setup(&env);
     let new_admin = Address::generate(&env);
-    let other_token = Address::generate(&env);
+    let other_token = env.register(MockToken, ());
     let wasm = BytesN::from_array(&env, &[9u8; 32]);
 
     ctx.registry.propose_admin(&ctx.admin, &new_admin);
@@ -6050,6 +8920,68 @@ fn test_admin_transfer_moves_every_admin_right() {
     ctx.registry.propose_admin(&new_admin, &ctx.admin);
     ctx.registry.accept_admin(&ctx.admin);
     assert_eq!(ctx.registry.get_admin(), ctx.admin);
+}
+
+#[test]
+fn test_accepted_admin_holds_pause_and_protocol_fee_rights() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let escrow_before = ctx.token.balance(&ctx.registry_id());
+    let provider_before = ctx.token.balance(&ctx.provider);
+    let consumer_before = ctx.token.balance(&ctx.consumer);
+    let new_admin = Address::generate(&env);
+    let third_party = Address::generate(&env);
+    let fee_recipient = Address::generate(&env);
+
+    ctx.registry.propose_admin(&ctx.admin, &new_admin);
+    ctx.registry.accept_admin(&new_admin);
+    assert_eq!(ctx.registry.get_admin(), new_admin);
+
+    // The previous admin and a third party are locked out of every right that
+    // changed hands with the transfer.
+    for caller in [&ctx.admin, &third_party] {
+        assert_eq!(ctx.registry.try_pause(caller), Err(Ok(Error::Unauthorized)));
+        assert_eq!(
+            ctx.registry.try_unpause(caller),
+            Err(Ok(Error::Unauthorized))
+        );
+        assert_eq!(
+            ctx.registry
+                .try_set_protocol_fee(caller, &250, &Some(fee_recipient.clone())),
+            Err(Ok(Error::Unauthorized))
+        );
+    }
+    assert!(!ctx.registry.is_paused());
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
+
+    // The accepted admin can pause, unpause and configure the protocol fee.
+    ctx.registry.pause(&new_admin);
+    assert!(ctx.registry.is_paused());
+    ctx.registry.unpause(&new_admin);
+    assert!(!ctx.registry.is_paused());
+    ctx.registry
+        .set_protocol_fee(&new_admin, &250, &Some(fee_recipient.clone()));
+    assert_eq!(
+        ctx.registry.get_protocol_fee(),
+        (250, Some(fee_recipient.clone()))
+    );
+
+    // The outgoing admin stays locked out after the new admin configures it.
+    assert_eq!(
+        ctx.registry.try_set_protocol_fee(&ctx.admin, &0, &None),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(ctx.registry.get_protocol_fee(), (250, Some(fee_recipient)));
+
+    // The admin transfer itself moved no escrow.
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), escrow_before);
+    assert_eq!(ctx.token.balance(&ctx.provider), provider_before);
+    assert_eq!(ctx.token.balance(&ctx.consumer), consumer_before);
+    assert_eq!(ctx.registry.locked_balance(&lease_id), 10 * RATE);
 }
 
 #[test]
@@ -6554,4 +9486,3681 @@ fn test_paused_contract_still_releases_settlement_and_revocation_refunds() {
         ctx.token.balance(&ctx.consumer),
         consumer_before + RATE * 6 + RATE * 10
     );
+}
+
+#[test]
+fn test_paused_read_views_preserve_ttl_and_explicit_bumps_remain_available() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let new_admin = Address::generate(&env);
+    ctx.registry.propose_admin(&ctx.admin, &new_admin);
+    ctx.registry
+        .propose_upgrade(&ctx.admin, &BytesN::from_array(&env, &[7; 32]));
+    let pending = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry.settle_lease(&ctx.provider, &pending, &10);
+    let paid = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    env.ledger().set_timestamp(1_100);
+    ctx.registry.settle_lease(&ctx.provider, &paid, &1);
+    env.ledger().set_timestamp(1_100 + CHALLENGE_WINDOW_SECS);
+    ctx.registry.finalize_settlement(&paid);
+    let revoked = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let cancel = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100_000);
+    ctx.registry.request_early_cancel(&ctx.consumer, &cancel);
+    env.ledger()
+        .set_timestamp(1_100 + CHALLENGE_WINDOW_SECS + 100 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &revoked);
+    ctx.registry.pause(&ctx.admin);
+
+    assert!(ctx.registry.is_paused());
+    assert_eq!(ctx.registry.get_admin(), ctx.admin);
+    assert_eq!(
+        ctx.registry.get_pending_admin().unwrap().new_admin,
+        new_admin
+    );
+    assert_eq!(ctx.registry.get_token(), ctx.token.address);
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
+    assert!(ctx.registry.get_pending_upgrade().is_some());
+    assert_eq!(ctx.registry.service_count(), 1);
+    assert_eq!(ctx.registry.lease_count(), 4);
+    assert_eq!(ctx.registry.get_service(&service_id).provider, ctx.provider);
+    assert_eq!(
+        ctx.registry
+            .services_for_provider(&ctx.provider, &0, &10)
+            .service_ids
+            .len(),
+        1
+    );
+    assert_eq!(ctx.registry.get_lease(&pending).consumer, ctx.consumer);
+    assert_eq!(
+        ctx.registry
+            .quote_lease(&service_id, &1, &60)
+            .locked_deposit,
+        RATE
+    );
+    assert_eq!(ctx.registry.lease_status(&revoked), LeaseStatus::Revoked);
+    assert_eq!(
+        ctx.registry.service_stats(&service_id),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 1,
+            total_payout: RATE,
+        }
+    );
+    assert_eq!(ctx.registry.schema_version(), SCHEMA_VERSION);
+    assert_eq!(ctx.registry.code_schema_version(), SCHEMA_VERSION);
+    assert_eq!(ctx.registry.remaining_calls(&pending), 0);
+    assert_eq!(
+        ctx.registry.get_settlement(&pending).state,
+        SettlementState::Pending
+    );
+    assert_eq!(ctx.registry.locked_balance(&pending), RATE * 10);
+    assert_eq!(
+        ctx.registry.get_services(&1, &MAX_PAGE_SIZE).services.len(),
+        1
+    );
+    assert_eq!(ctx.registry.get_leases(&1, &MAX_PAGE_SIZE).leases.len(), 4);
+    assert!(!ctx.registry.version().is_empty());
+
+    let registry_id = ctx.registry_id();
+    let keys = [
+        DataKey::Service(service_id),
+        DataKey::ServiceStats(service_id),
+        DataKey::ProviderServices(ctx.provider.clone()),
+        DataKey::Lease(pending),
+        DataKey::Lease(paid),
+        DataKey::Lease(revoked),
+        DataKey::Lease(cancel),
+        DataKey::LeaseRevoked(revoked),
+        DataKey::CancelRequest(cancel),
+        DataKey::Settlement(pending),
+        DataKey::Settlement(paid),
+    ];
+    let instance_before = instance_ttl(&env, &registry_id);
+    let persistent_before: std::vec::Vec<_> = keys
+        .iter()
+        .map(|key| persistent_ttl(&env, &registry_id, key))
+        .collect();
+    // Repeat the read surface as a single paused read-only batch, then prove
+    // none of the instance or persistent entries was extended.
+    ctx.registry.get_admin();
+    ctx.registry.get_pending_admin();
+    ctx.registry.get_token();
+    ctx.registry.get_protocol_fee();
+    ctx.registry.get_pending_upgrade();
+    ctx.registry.version();
+    ctx.registry.service_count();
+    ctx.registry.lease_count();
+    ctx.registry.get_service(&service_id);
+    ctx.registry.services_for_provider(&ctx.provider, &0, &10);
+    ctx.registry.get_lease(&pending);
+    ctx.registry.quote_lease(&service_id, &1, &60);
+    ctx.registry.lease_status(&revoked);
+    ctx.registry.service_stats(&service_id);
+    ctx.registry.schema_version();
+    ctx.registry.code_schema_version();
+    ctx.registry.remaining_calls(&pending);
+    ctx.registry.get_settlement(&pending);
+    ctx.registry.is_paused();
+    ctx.registry.locked_balance(&pending);
+    ctx.registry.get_services(&1, &MAX_PAGE_SIZE);
+    ctx.registry.get_leases(&1, &MAX_PAGE_SIZE);
+    assert_eq!(instance_ttl(&env, &registry_id), instance_before);
+    for (key, before) in keys.iter().zip(persistent_before) {
+        assert_eq!(persistent_ttl(&env, &registry_id, key), before, "{key:?}");
+    }
+
+    // Explicit rent maintenance is intentionally callable during an incident;
+    // its ordinary lease-state checks still apply.
+    ctx.registry.bump_service(&service_id);
+    ctx.registry.bump_lease(&cancel);
+    assert!(ctx.registry.is_paused());
+}
+
+// ---------------------------------------------------------------------------
+// Property / model test: service_stats == sum of finalized settlements (#318)
+// ---------------------------------------------------------------------------
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        (self.next() as usize) % upper
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ModelLeaseState {
+    Active,
+    Pending {
+        verified_calls: u32,
+        payout: i128,
+        challengeable_until: u64,
+    },
+    Challenged {
+        verified_calls: u32,
+        payout: i128,
+        challengeable_until: u64,
+    },
+    Finalized,
+    Revoked,
+}
+
+#[derive(Clone, Debug)]
+struct ModelLease {
+    id: u64,
+    service_idx: usize,
+    allocated_calls: u32,
+    rate_per_call: i128,
+    expires_at: u64,
+    state: ModelLeaseState,
+}
+
+fn assert_service_stats_match_model(
+    ctx: &Ctx<'_>,
+    service_ids: &[u64],
+    expected: &[ServiceStats],
+    context: &str,
+) {
+    for (idx, (&service_id, model)) in service_ids.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            ctx.registry.service_stats(&service_id),
+            *model,
+            "service_stats diverged for service[{idx}] (id={service_id}) after {context}"
+        );
+    }
+}
+
+fn run_service_stats_model(seed: u64, steps: usize) {
+    let env = Env::default();
+    let mut now: u64 = 1_000;
+    env.ledger().set_timestamp(now);
+
+    let ctx = setup(&env);
+    // Give the consumer plenty of balance for many leases across services.
+    ctx.token.mint(&ctx.consumer, &(FUNDING * 100));
+
+    let rates = [RATE, RATE * 3, RATE * 7];
+    let mut service_ids = std::vec::Vec::new();
+    let mut expected = std::vec::Vec::new();
+    for (i, &rate) in rates.iter().enumerate() {
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes[0] = (i as u8) + 1;
+        let sid = ctx.registry.register_service(
+            &ctx.provider,
+            &rate,
+            &BytesN::from_array(&env, &hash_bytes),
+        );
+        service_ids.push(sid);
+        expected.push(ServiceStats {
+            settled_leases: 0,
+            settled_calls: 0,
+            total_payout: 0,
+        });
+    }
+
+    let mut rng = XorShift64(seed);
+    let mut leases: std::vec::Vec<ModelLease> = std::vec::Vec::new();
+
+    assert_service_stats_match_model(&ctx, &service_ids, &expected, "initial setup");
+
+    for step in 0..steps {
+        let op = if leases.is_empty() { 0 } else { rng.range(8) };
+
+        match op {
+            // 0: create_lease
+            0 => {
+                let s_idx = rng.range(service_ids.len());
+                let calls = (rng.range(15) as u32) + 1;
+                let duration = ((rng.range(10) as u64) + 1) * 300;
+                let lease_id = ctx.registry.create_lease(
+                    &ctx.consumer,
+                    &service_ids[s_idx],
+                    &calls,
+                    &duration,
+                );
+                leases.push(ModelLease {
+                    id: lease_id,
+                    service_idx: s_idx,
+                    allocated_calls: calls,
+                    rate_per_call: rates[s_idx],
+                    expires_at: now + duration,
+                    state: ModelLeaseState::Active,
+                });
+            }
+            // 1: settle_lease (pending settlement — must NOT change service_stats)
+            1 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| l.state == ModelLeaseState::Active)
+                {
+                    let verified = rng.range((lease.allocated_calls as usize) + 1) as u32;
+                    if verified < lease.allocated_calls && now < lease.expires_at {
+                        now = lease.expires_at;
+                        env.ledger().set_timestamp(now);
+                    }
+                    ctx.registry
+                        .settle_lease(&ctx.provider, &lease.id, &verified);
+                    let payout = lease.rate_per_call * i128::from(verified);
+                    lease.state = ModelLeaseState::Pending {
+                        verified_calls: verified,
+                        payout,
+                        challengeable_until: now + CHALLENGE_WINDOW_SECS,
+                    };
+                }
+            }
+            // 2: challenge_settlement (must NOT change service_stats)
+            2 => {
+                if let Some(lease) = leases.iter_mut().find(|l| {
+                    matches!(
+                        l.state,
+                        ModelLeaseState::Pending {
+                            challengeable_until,
+                            ..
+                        } if now < challengeable_until
+                    )
+                }) {
+                    ctx.registry.challenge_settlement(
+                        &ctx.consumer,
+                        &lease.id,
+                        &evidence_hash(&env),
+                    );
+                    if let ModelLeaseState::Pending {
+                        verified_calls,
+                        payout,
+                        challengeable_until,
+                    } = lease.state
+                    {
+                        lease.state = ModelLeaseState::Challenged {
+                            verified_calls,
+                            payout,
+                            challengeable_until,
+                        };
+                    }
+                }
+            }
+            // 3: cancel_challenge (must NOT change service_stats)
+            3 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| matches!(l.state, ModelLeaseState::Challenged { .. }))
+                {
+                    ctx.registry.cancel_challenge(&ctx.consumer, &lease.id);
+                    if let ModelLeaseState::Challenged {
+                        verified_calls,
+                        payout,
+                        challengeable_until,
+                    } = lease.state
+                    {
+                        lease.state = ModelLeaseState::Pending {
+                            verified_calls,
+                            payout,
+                            challengeable_until,
+                        };
+                    }
+                }
+            }
+            // 4: resolve_challenge (uphold or reject)
+            4 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| matches!(l.state, ModelLeaseState::Challenged { .. }))
+                {
+                    let upheld = rng.range(2) == 0;
+                    ctx.registry
+                        .resolve_challenge(&ctx.admin, &lease.id, &upheld);
+                    if let ModelLeaseState::Challenged {
+                        verified_calls,
+                        payout,
+                        ..
+                    } = lease.state
+                    {
+                        let stats = &mut expected[lease.service_idx];
+                        stats.settled_leases += 1;
+                        if !upheld && payout > 0 {
+                            stats.settled_calls += u64::from(verified_calls);
+                            stats.total_payout += payout;
+                        }
+                        lease.state = ModelLeaseState::Finalized;
+                    }
+                }
+            }
+            // 5: finalize_settlement
+            5 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| matches!(l.state, ModelLeaseState::Pending { .. }))
+                {
+                    if let ModelLeaseState::Pending {
+                        verified_calls,
+                        payout,
+                        challengeable_until,
+                    } = lease.state
+                    {
+                        if now < challengeable_until {
+                            now = challengeable_until;
+                            env.ledger().set_timestamp(now);
+                        }
+                        ctx.registry.finalize_settlement(&lease.id);
+                        let stats = &mut expected[lease.service_idx];
+                        stats.settled_leases += 1;
+                        if payout > 0 {
+                            stats.settled_calls += u64::from(verified_calls);
+                            stats.total_payout += payout;
+                        }
+                        lease.state = ModelLeaseState::Finalized;
+                    }
+                }
+            }
+            // 6: early cancellation (request + approve)
+            6 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| l.state == ModelLeaseState::Active && now < l.expires_at)
+                {
+                    let verified = rng.range((lease.allocated_calls as usize) + 1) as u32;
+                    ctx.registry.request_early_cancel(&ctx.consumer, &lease.id);
+                    ctx.registry
+                        .approve_early_cancel(&ctx.provider, &lease.id, &verified);
+                    let payout = lease.rate_per_call * i128::from(verified);
+                    let stats = &mut expected[lease.service_idx];
+                    stats.settled_leases += 1;
+                    if payout > 0 {
+                        stats.settled_calls += u64::from(verified);
+                        stats.total_payout += payout;
+                    }
+                    lease.state = ModelLeaseState::Finalized;
+                }
+            }
+            // 7: revoke_expired_lease (must NOT change service_stats)
+            _ => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| l.state == ModelLeaseState::Active)
+                {
+                    let revoke_at = lease.expires_at + GRACE + 1;
+                    if now < revoke_at {
+                        now = revoke_at;
+                        env.ledger().set_timestamp(now);
+                    }
+                    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease.id);
+                    lease.state = ModelLeaseState::Revoked;
+                }
+            }
+        }
+
+        assert_service_stats_match_model(
+            &ctx,
+            &service_ids,
+            &expected,
+            &std::format!("seed={seed} step={step} op={op}"),
+        );
+    }
+}
+
+#[test]
+fn test_service_stats_property_model_matches_finalized_settlements() {
+    for seed in [
+        0x1234_5678_9abc_def0,
+        0xfeed_face_cafe_babe,
+        0xdead_beef_0000_0318,
+        0x0000_0001_0000_0002,
+        0xa5a5_5a5a_f0f0_0f0f,
+    ] {
+        run_service_stats_model(seed, 60);
+    }
+}
+
+#[test]
+fn test_service_stats_model_regression_mixed_lifecycle() {
+    // Deterministic regression covering every transition across two services,
+    // explicitly verifying that revocations and pending/challenged settlements
+    // are excluded until finalized.
+    let env = Env::default();
+    let mut now = 1_000;
+    env.ledger().set_timestamp(now);
+    let ctx = setup(&env);
+
+    let s1 = ctx
+        .registry
+        .register_service(&ctx.provider, &RATE, &endpoint_hash(&env));
+    let mut hash2 = [0u8; 32];
+    hash2[0] = 2;
+    let s2 = ctx.registry.register_service(
+        &ctx.provider,
+        &(RATE * 5),
+        &BytesN::from_array(&env, &hash2),
+    );
+
+    // 1. Pending settlement on s1: excluded from service_stats.
+    let l_pending = ctx.registry.create_lease(&ctx.consumer, &s1, &10, &1_000);
+    now += 1_000;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &l_pending, &7);
+    assert_eq!(
+        ctx.registry.service_stats(&s1),
+        ServiceStats {
+            settled_leases: 0,
+            settled_calls: 0,
+            total_payout: 0,
+        }
+    );
+
+    // 2. Challenge -> cancel -> finalize on s1: counted only on finalize.
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &l_pending, &evidence_hash(&env));
+    ctx.registry.cancel_challenge(&ctx.consumer, &l_pending);
+    assert_eq!(ctx.registry.service_stats(&s1).settled_leases, 0);
+    now += CHALLENGE_WINDOW_SECS;
+    env.ledger().set_timestamp(now);
+    ctx.registry.finalize_settlement(&l_pending);
+    assert_eq!(
+        ctx.registry.service_stats(&s1),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 7,
+            total_payout: RATE * 7,
+        }
+    );
+
+    // 3. Challenge upheld on s1: settled_leases increments, calls and payout stay unchanged.
+    let l_upheld = ctx.registry.create_lease(&ctx.consumer, &s1, &5, &500);
+    now += 500;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &l_upheld, &5);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &l_upheld, &evidence_hash(&env));
+    ctx.registry.resolve_challenge(&ctx.admin, &l_upheld, &true);
+    assert_eq!(
+        ctx.registry.service_stats(&s1),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 7,
+            total_payout: RATE * 7,
+        }
+    );
+
+    // 4. Challenge rejected on s2: counted with full verified calls and payout.
+    let l_rejected = ctx.registry.create_lease(&ctx.consumer, &s2, &4, &500);
+    now += 500;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &l_rejected, &3);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &l_rejected, &evidence_hash(&env));
+    ctx.registry
+        .resolve_challenge(&ctx.admin, &l_rejected, &false);
+    assert_eq!(
+        ctx.registry.service_stats(&s2),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 3,
+            total_payout: RATE * 5 * 3,
+        }
+    );
+
+    // 5. Early cancellation approved on s2: counted immediately.
+    let l_early = ctx.registry.create_lease(&ctx.consumer, &s2, &6, &1_000);
+    ctx.registry.request_early_cancel(&ctx.consumer, &l_early);
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &l_early, &2);
+    assert_eq!(
+        ctx.registry.service_stats(&s2),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 5,
+            total_payout: RATE * 5 * 5,
+        }
+    );
+
+    // 6. Revoked expired lease on s1 and s2: excluded from both.
+    let l_rev1 = ctx.registry.create_lease(&ctx.consumer, &s1, &8, &500);
+    let l_rev2 = ctx.registry.create_lease(&ctx.consumer, &s2, &8, &500);
+    now += 500 + GRACE + 1;
+    env.ledger().set_timestamp(now);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &l_rev1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &l_rev2);
+    assert_eq!(
+        ctx.registry.service_stats(&s1),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 7,
+            total_payout: RATE * 7,
+        }
+    );
+    assert_eq!(
+        ctx.registry.service_stats(&s2),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 5,
+            total_payout: RATE * 5 * 5,
+        }
+    );
+}
+
+#[test]
+fn test_service_stats_change_only_when_settlement_is_finalized_or_upheld() {
+    let env = Env::default();
+    let mut now = 1_000;
+    env.ledger().set_timestamp(now);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let initial_consumer = ctx.token.balance(&ctx.consumer);
+
+    // A proposal and its challenge lifecycle must not count as paid revenue.
+    let finalized = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &500);
+    now += 500;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &finalized, &4);
+    let empty = ServiceStats {
+        settled_leases: 0,
+        settled_calls: 0,
+        total_payout: 0,
+    };
+    assert_eq!(ctx.registry.service_stats(&service_id), empty);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &finalized, &evidence_hash(&env));
+    assert_eq!(ctx.registry.service_stats(&service_id), empty);
+    ctx.registry.cancel_challenge(&ctx.consumer, &finalized);
+    assert_eq!(ctx.registry.service_stats(&service_id), empty);
+    let consumer_after_create = ctx.token.balance(&ctx.consumer);
+    now += CHALLENGE_WINDOW_SECS;
+    env.ledger().set_timestamp(now);
+    ctx.registry.finalize_settlement(&finalized);
+    assert_eq!(
+        ctx.registry.service_stats(&service_id),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 4,
+            total_payout: RATE * 4,
+        }
+    );
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_after_create + RATE * 6
+    );
+    assert_eq!(initial_consumer - consumer_after_create, RATE * 10);
+
+    // An upheld challenge increments the settled lease count once, but pays
+    // zero calls and zero tokens to the provider.
+    let upheld = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &500);
+    now += 500;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &upheld, &3);
+    assert_eq!(
+        ctx.registry.service_stats(&service_id),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 4,
+            total_payout: RATE * 4,
+        }
+    );
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &upheld, &evidence_hash(&env));
+    assert_eq!(ctx.registry.service_stats(&service_id).settled_leases, 1);
+    ctx.registry.resolve_challenge(&ctx.admin, &upheld, &true);
+    assert_eq!(
+        ctx.registry.service_stats(&service_id),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 4,
+            total_payout: RATE * 4,
+        }
+    );
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_after_create + RATE * 6
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M-of-N threshold attestation (#311)
+// ---------------------------------------------------------------------------
+
+fn sign_usage_for_seed(
+    env: &Env,
+    registry: &Address,
+    seed: &[u8; 32],
+    lease_id: u64,
+    service_id: u64,
+    verified_calls: u32,
+    valid_until: u64,
+) -> AttestorSignature {
+    let msg = usage_attestation_message(
+        env,
+        registry,
+        lease_id,
+        service_id,
+        verified_calls,
+        valid_until,
+    );
+    let len = msg.len() as usize;
+    let mut buf = [0u8; 128];
+    msg.copy_into_slice(&mut buf[..len]);
+    let (pk, sig) = test_ed25519::sign(seed, &buf[..len]);
+    AttestorSignature {
+        signer: BytesN::from_array(env, &pk),
+        signature: BytesN::from_array(env, &sig),
+    }
+}
+
+/// Return four test seeds sorted by their resulting Ed25519 public key bytes,
+/// so tests can construct canonical ascending and intentionally out-of-order
+/// signature vectors deterministically.
+fn sorted_test_seeds() -> [[u8; 32]; 4] {
+    let mut pairs: [([u8; 32], [u8; 32]); 4] = [
+        ([1u8; 32], test_ed25519::pubkey_from_seed(&[1u8; 32])),
+        ([2u8; 32], test_ed25519::pubkey_from_seed(&[2u8; 32])),
+        ([3u8; 32], test_ed25519::pubkey_from_seed(&[3u8; 32])),
+        ([4u8; 32], test_ed25519::pubkey_from_seed(&[4u8; 32])),
+    ];
+    pairs.sort_by_key(|a| a.1);
+    [pairs[0].0, pairs[1].0, pairs[2].0, pairs[3].0]
+}
+
+fn attestor_set_from_seeds(env: &Env, seeds: &[[u8; 32]], threshold: u32) -> AttestorSet {
+    let mut attestors = Vec::new(env);
+    for seed in seeds {
+        let pk = test_ed25519::pubkey_from_seed(seed);
+        attestors.push_back(BytesN::from_array(env, &pk));
+    }
+    AttestorSet {
+        attestors,
+        threshold,
+    }
+}
+
+#[test]
+fn test_threshold_attestors_config_validation_and_views() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    assert_eq!(ctx.registry.get_service_attestors(&service_id), None);
+
+    // Non-owner cannot configure threshold attestors.
+    let outsider = Address::generate(&env);
+    let valid_cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestors(&outsider, &service_id, &Some(valid_cfg.clone())),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // Empty set, threshold 0, threshold > len, duplicate key, and > MAX are rejected.
+    assert_eq!(
+        ctx.registry.try_set_service_attestors(
+            &ctx.provider,
+            &service_id,
+            &Some(AttestorSet {
+                attestors: Vec::new(&env),
+                threshold: 1,
+            }),
+        ),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+    assert_eq!(
+        ctx.registry.try_set_service_attestors(
+            &ctx.provider,
+            &service_id,
+            &Some(attestor_set_from_seeds(&env, &seeds[..3], 0)),
+        ),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+    assert_eq!(
+        ctx.registry.try_set_service_attestors(
+            &ctx.provider,
+            &service_id,
+            &Some(attestor_set_from_seeds(&env, &seeds[..3], 4)),
+        ),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+    let dup_cfg = attestor_set_from_seeds(&env, &[seeds[0], seeds[1], seeds[0]], 2);
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestors(&ctx.provider, &service_id, &Some(dup_cfg)),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+
+    let mut oversized = Vec::new(&env);
+    for i in 0..=MAX_ATTESTOR_SET_SIZE {
+        let mut s = [0u8; 32];
+        s[0] = (i + 10) as u8;
+        oversized.push_back(BytesN::from_array(
+            &env,
+            &test_ed25519::pubkey_from_seed(&s),
+        ));
+    }
+    assert_eq!(
+        ctx.registry.try_set_service_attestors(
+            &ctx.provider,
+            &service_id,
+            &Some(AttestorSet {
+                attestors: oversized,
+                threshold: 1,
+            }),
+        ),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+
+    // Valid 2-of-3 config emits event and is readable via pure view.
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(valid_cfg.clone()));
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceAttestorsSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            config: Some(valid_cfg.clone()),
+        },
+    );
+    assert_eq!(
+        ctx.registry.get_service_attestors(&service_id),
+        Some(valid_cfg)
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+}
+
+#[test]
+fn test_threshold_attestation_happy_path_m_of_n_and_k_gt_m() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    // Configure 2-of-3 threshold attestors.
+    let cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg));
+
+    let lease_1 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let lease_2 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Expire both leases.
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    // Lease 1: exactly M = 2 distinct valid signatures (seeds[0], seeds[2]).
+    let mut sigs_1 = Vec::new(&env);
+    sigs_1.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[0],
+        lease_1,
+        service_id,
+        6,
+        valid_until,
+    ));
+    sigs_1.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[2],
+        lease_1,
+        service_id,
+        6,
+        valid_until,
+    ));
+    ctx.registry.settle_lease_threshold_attested(
+        &ctx.provider,
+        &lease_1,
+        &6,
+        &ThresholdUsageAttestation {
+            lease_id: lease_1,
+            service_id,
+            verified_calls: 6,
+            valid_until,
+            signatures: sigs_1,
+        },
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_1);
+    assert_eq!(ctx.token.balance(&ctx.provider), 6 * RATE);
+
+    // Lease 2: K = 3 > M = 2 valid signatures also succeeds.
+    let valid_until_2 = env.ledger().timestamp() + 500;
+    let mut sigs_2 = Vec::new(&env);
+    for s in &seeds[..3] {
+        sigs_2.push_back(sign_usage_for_seed(
+            &env,
+            &ctx.registry_id(),
+            s,
+            lease_2,
+            service_id,
+            4,
+            valid_until_2,
+        ));
+    }
+    ctx.registry.settle_lease_threshold_attested(
+        &ctx.provider,
+        &lease_2,
+        &4,
+        &ThresholdUsageAttestation {
+            lease_id: lease_2,
+            service_id,
+            verified_calls: 4,
+            valid_until: valid_until_2,
+            signatures: sigs_2,
+        },
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_2);
+    assert_eq!(ctx.token.balance(&ctx.provider), 10 * RATE);
+}
+
+#[test]
+fn test_threshold_attestation_rejects_duplicate_unknown_insufficient_and_unsorted() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    // Before threshold configuration, threshold settlement is rejected with AttestorNotConfigured.
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: Vec::new(&env),
+            },
+        ),
+        Err(Ok(Error::AttestorNotConfigured))
+    );
+
+    // Configure 2-of-3 from seeds[0..3]; seeds[3] is unknown.
+    let cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg));
+
+    let sig0 = sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[0],
+        lease_id,
+        service_id,
+        5,
+        valid_until,
+    );
+    let sig1 = sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[1],
+        lease_id,
+        service_id,
+        5,
+        valid_until,
+    );
+    let sig_unknown = sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[3],
+        lease_id,
+        service_id,
+        5,
+        valid_until,
+    );
+
+    // Plain settle_lease and single-key settle_lease_attested are blocked.
+    assert_eq!(
+        ctx.registry.try_settle_lease(&ctx.provider, &lease_id, &5),
+        Err(Ok(Error::AttestationRequired))
+    );
+    assert_eq!(
+        ctx.registry.try_settle_lease_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &UsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signature: sig0.signature.clone(),
+            },
+        ),
+        Err(Ok(Error::AttestationRequired))
+    );
+
+    // Insufficient count: 1 signature when threshold is 2.
+    let mut one_sig = Vec::new(&env);
+    one_sig.push_back(sig0.clone());
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: one_sig,
+            },
+        ),
+        Err(Ok(Error::InsufficientAttestations))
+    );
+
+    // Duplicate signer: adjacent [sig0, sig0].
+    let mut dup_adj = Vec::new(&env);
+    dup_adj.push_back(sig0.clone());
+    dup_adj.push_back(sig0.clone());
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: dup_adj,
+            },
+        ),
+        Err(Ok(Error::DuplicateAttestorSignature))
+    );
+
+    // Duplicate signer: non-adjacent [sig0, sig1, sig0].
+    let mut dup_non_adj = Vec::new(&env);
+    dup_non_adj.push_back(sig0.clone());
+    dup_non_adj.push_back(sig1.clone());
+    dup_non_adj.push_back(sig0.clone());
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: dup_non_adj,
+            },
+        ),
+        Err(Ok(Error::DuplicateAttestorSignature))
+    );
+
+    // Unknown signer key: [sig0, sig_unknown].
+    let mut with_unknown = Vec::new(&env);
+    with_unknown.push_back(sig0.clone());
+    with_unknown.push_back(sig_unknown);
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: with_unknown,
+            },
+        ),
+        Err(Ok(Error::UnknownAttestor))
+    );
+
+    // Out-of-order signers: [sig1, sig0].
+    let mut unsorted = Vec::new(&env);
+    unsorted.push_back(sig1.clone());
+    unsorted.push_back(sig0.clone());
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: unsorted,
+            },
+        ),
+        Err(Ok(Error::InvalidAttestorOrder))
+    );
+
+    // Stale valid_until and mismatched verified_calls / lease_id.
+    let mut valid_sigs = Vec::new(&env);
+    valid_sigs.push_back(sig0);
+    valid_sigs.push_back(sig1);
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until: env.ledger().timestamp() - 1,
+                signatures: valid_sigs.clone(),
+            },
+        ),
+        Err(Ok(Error::AttestationStale))
+    );
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &6,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: valid_sigs.clone(),
+            },
+        ),
+        Err(Ok(Error::AttestationMismatch))
+    );
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id: lease_id + 1,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: valid_sigs,
+            },
+        ),
+        Err(Ok(Error::AttestationMismatch))
+    );
+}
+
+#[test]
+#[should_panic]
+fn test_threshold_attestation_forged_signature_aborts() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    let cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    let sig0 = sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[0],
+        lease_id,
+        service_id,
+        5,
+        valid_until,
+    );
+    let sig1 = sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[1],
+        lease_id,
+        service_id,
+        5,
+        valid_until,
+    );
+    let mut forged_bytes = sig1.signature.to_array();
+    forged_bytes[0] ^= 0x01;
+
+    let mut sigs = Vec::new(&env);
+    sigs.push_back(sig0);
+    sigs.push_back(AttestorSignature {
+        signer: sig1.signer,
+        signature: BytesN::from_array(&env, &forged_bytes),
+    });
+
+    ctx.registry.settle_lease_threshold_attested(
+        &ctx.provider,
+        &lease_id,
+        &5,
+        &ThresholdUsageAttestation {
+            lease_id,
+            service_id,
+            verified_calls: 5,
+            valid_until,
+            signatures: sigs,
+        },
+    );
+}
+
+#[test]
+fn test_threshold_attestation_rotation_affects_unsettled_leases() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    // Create two leases under {0, 1, 2} with threshold 2.
+    let initial_cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(initial_cfg));
+    let lease_1 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let lease_2 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Rotate set to {1, 2, 3} with threshold 2 while leases are unsettled.
+    let rotated_cfg = attestor_set_from_seeds(&env, &seeds[1..4], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(rotated_cfg));
+
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    // Signature from rotated-out key seeds[0] fails with UnknownAttestor.
+    let mut old_sigs = Vec::new(&env);
+    old_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[0],
+        lease_1,
+        service_id,
+        7,
+        valid_until,
+    ));
+    old_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[1],
+        lease_1,
+        service_id,
+        7,
+        valid_until,
+    ));
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_1,
+            &7,
+            &ThresholdUsageAttestation {
+                lease_id: lease_1,
+                service_id,
+                verified_calls: 7,
+                valid_until,
+                signatures: old_sigs,
+            },
+        ),
+        Err(Ok(Error::UnknownAttestor))
+    );
+
+    // Signatures from rotated set (seeds[1], seeds[3]) settle the unsettled lease.
+    let mut rotated_sigs = Vec::new(&env);
+    rotated_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[1],
+        lease_1,
+        service_id,
+        7,
+        valid_until,
+    ));
+    rotated_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[3],
+        lease_1,
+        service_id,
+        7,
+        valid_until,
+    ));
+    ctx.registry.settle_lease_threshold_attested(
+        &ctx.provider,
+        &lease_1,
+        &7,
+        &ThresholdUsageAttestation {
+            lease_id: lease_1,
+            service_id,
+            verified_calls: 7,
+            valid_until,
+            signatures: rotated_sigs,
+        },
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_1);
+    assert_eq!(ctx.token.balance(&ctx.provider), 7 * RATE);
+
+    // Consumer can always revoke expired unsettled lease regardless of threshold config.
+    env.ledger().set_timestamp(1_000 + 3_600 + GRACE + 1);
+    let consumer_before = ctx.token.balance(&ctx.consumer);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_2);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_before + 10 * RATE
+    );
+
+    // Clearing threshold config restores plain settle_lease for unsettled leases.
+    let lease_3 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &5, &600);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &None);
+    assert_eq!(ctx.registry.get_service_attestors(&service_id), None);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 600);
+    ctx.registry.settle_lease(&ctx.provider, &lease_3, &5);
+    finalize_after_challenge_window(&env, &ctx, &lease_3);
+    assert_eq!(ctx.token.balance(&ctx.provider), 12 * RATE);
+}
+
+#[test]
+fn test_single_attestor_mode_remains_compatible_and_switches_cleanly() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    let single_pk = BytesN::from_array(&env, &test_ed25519::pubkey_from_seed(&seeds[0]));
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &Some(single_pk.clone()));
+    assert_eq!(
+        ctx.registry.get_service_attestor(&service_id),
+        Some(single_pk)
+    );
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    // Single-attestor mode still settles via settle_lease_attested.
+    let sig = sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[0],
+        lease_id,
+        service_id,
+        8,
+        valid_until,
+    );
+    ctx.registry.settle_lease_attested(
+        &ctx.provider,
+        &lease_id,
+        &8,
+        &UsageAttestation {
+            lease_id,
+            service_id,
+            verified_calls: 8,
+            valid_until,
+            signature: sig.signature,
+        },
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+    assert_eq!(ctx.token.balance(&ctx.provider), 8 * RATE);
+
+    // Switching single -> threshold clears single; switching threshold -> single clears threshold.
+    let cfg = attestor_set_from_seeds(&env, &seeds[..2], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg.clone()));
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    assert_eq!(ctx.registry.get_service_attestors(&service_id), Some(cfg));
+
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &None);
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    assert_eq!(ctx.registry.get_service_attestors(&service_id), None);
+}
+
+// ---------------------------------------------------------------------------
+// Token decimals matrix (6, 7, 18 decimals & native SAC)
+// ---------------------------------------------------------------------------
+
+enum TokenBackend {
+    CustomMock {
+        decimals: u32,
+        name: &'static str,
+        symbol: &'static str,
+    },
+    NativeSac,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LeaseShapeOutcome {
+    settled_deposit: i128,
+    settled_provider_payout: i128,
+    settled_consumer_refund: i128,
+    settled_status: LeaseStatus,
+    early_cancel_deposit: i128,
+    early_cancel_provider_payout: i128,
+    early_cancel_consumer_refund: i128,
+    early_cancel_status: LeaseStatus,
+    revoked_deposit: i128,
+    revoked_consumer_refund: i128,
+    revoked_status: LeaseStatus,
+    service_stats: ServiceStats,
+}
+
+fn setup_token_backend<'a>(
+    env: &'a Env,
+    backend: &TokenBackend,
+    admin: &Address,
+    consumer: &Address,
+    funding: i128,
+) -> (KeyLeaseRegistryClient<'a>, Address, token::Client<'a>) {
+    let token_id = match backend {
+        TokenBackend::CustomMock {
+            decimals,
+            name,
+            symbol,
+        } => {
+            let id = env.register(MockToken, ());
+            let mock = MockTokenClient::new(env, &id);
+            mock.init_with_metadata(
+                admin,
+                decimals,
+                &String::from_str(env, name),
+                &String::from_str(env, symbol),
+            );
+            mock.mint(consumer, &funding);
+            id
+        }
+        TokenBackend::NativeSac => {
+            let sac = env.register_stellar_asset_contract_v2(admin.clone());
+            let id = sac.address();
+            token::StellarAssetClient::new(env, &id).mint(consumer, &funding);
+            id
+        }
+    };
+
+    let registry_id = env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(env, &registry_id);
+    registry.init(admin);
+    registry.set_token(admin, &token_id);
+
+    let token_client = token::Client::new(env, &token_id);
+    (registry, token_id, token_client)
+}
+
+fn mint_backend_tokens(
+    env: &Env,
+    backend: &TokenBackend,
+    token_id: &Address,
+    to: &Address,
+    amount: i128,
+) {
+    match backend {
+        TokenBackend::CustomMock { .. } => {
+            MockTokenClient::new(env, token_id).mint(to, &amount);
+        }
+        TokenBackend::NativeSac => {
+            token::StellarAssetClient::new(env, token_id).mint(to, &amount);
+        }
+    }
+}
+
+/// Run create -> settle -> finalize, early-cancel, and revoke paths on `backend`
+/// for a given `rate_per_call` (in base units) and return the observed outcomes.
+fn run_lease_lifecycle_matrix(backend: &TokenBackend, rate_per_call: i128) -> LeaseShapeOutcome {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+
+    let admin = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let consumer = Address::generate(&env);
+    // 25 calls across three leases (10 + 10 + 5) plus headroom.
+    let funding = rate_per_call * 30;
+
+    let (registry, _token_id, token_client) =
+        setup_token_backend(&env, backend, &admin, &consumer, funding);
+    let expected_decimals = match backend {
+        TokenBackend::CustomMock { decimals, .. } => *decimals,
+        TokenBackend::NativeSac => 7,
+    };
+    assert_eq!(token_client.decimals(), expected_decimals);
+
+    let service_id = registry.register_service(&provider, &rate_per_call, &endpoint_hash(&env));
+
+    // 1. Create -> settle -> finalize path (10 calls allocated, 4 verified).
+    let lease_settle = registry.create_lease(&consumer, &service_id, &10, &3_600);
+    let settled_deposit = registry.get_lease(&lease_settle).locked_deposit;
+    assert_eq!(settled_deposit, rate_per_call * 10);
+    assert_eq!(token_client.balance(&registry.address), settled_deposit);
+    assert_eq!(token_client.balance(&consumer), funding - settled_deposit);
+
+    env.ledger().set_timestamp(4_601);
+    registry.settle_lease(&provider, &lease_settle, &4);
+    env.ledger().set_timestamp(4_601 + CHALLENGE_WINDOW_SECS);
+    registry.finalize_settlement(&lease_settle);
+
+    let settled_provider_payout = token_client.balance(&provider);
+    let settled_consumer_refund = token_client.balance(&consumer) - (funding - settled_deposit);
+    let settled_status = registry.lease_status(&lease_settle);
+    assert_eq!(settled_provider_payout, rate_per_call * 4);
+    assert_eq!(settled_consumer_refund, rate_per_call * 6);
+    assert_eq!(settled_status, LeaseStatus::Settled);
+    assert_eq!(token_client.balance(&registry.address), 0);
+
+    // 2. Early-cancel path (10 calls allocated, 3 verified on approval).
+    let provider_before_cancel = token_client.balance(&provider);
+    let consumer_before_cancel = token_client.balance(&consumer);
+    let lease_cancel = registry.create_lease(&consumer, &service_id, &10, &3_600);
+    let early_cancel_deposit = registry.get_lease(&lease_cancel).locked_deposit;
+    assert_eq!(early_cancel_deposit, rate_per_call * 10);
+
+    registry.request_early_cancel(&consumer, &lease_cancel);
+    registry.approve_early_cancel(&provider, &lease_cancel, &3);
+
+    let early_cancel_provider_payout = token_client.balance(&provider) - provider_before_cancel;
+    let early_cancel_consumer_refund =
+        token_client.balance(&consumer) - (consumer_before_cancel - early_cancel_deposit);
+    let early_cancel_status = registry.lease_status(&lease_cancel);
+    assert_eq!(early_cancel_provider_payout, rate_per_call * 3);
+    assert_eq!(early_cancel_consumer_refund, rate_per_call * 7);
+    assert_eq!(early_cancel_status, LeaseStatus::Settled);
+    assert_eq!(token_client.balance(&registry.address), 0);
+
+    // 3. Revoke path (5 calls allocated, provider never settles before grace ends).
+    let provider_before_revoke = token_client.balance(&provider);
+    let consumer_before_revoke = token_client.balance(&consumer);
+    let lease_revoke = registry.create_lease(&consumer, &service_id, &5, &3_600);
+    let revoked_deposit = registry.get_lease(&lease_revoke).locked_deposit;
+    assert_eq!(revoked_deposit, rate_per_call * 5);
+
+    let revoke_at = registry.get_lease(&lease_revoke).expires_at + GRACE + 1;
+    env.ledger().set_timestamp(revoke_at);
+    registry.revoke_expired_lease(&consumer, &lease_revoke);
+
+    let revoked_consumer_refund =
+        token_client.balance(&consumer) - (consumer_before_revoke - revoked_deposit);
+    let revoked_status = registry.lease_status(&lease_revoke);
+    assert_eq!(token_client.balance(&provider), provider_before_revoke);
+    assert_eq!(revoked_consumer_refund, revoked_deposit);
+    assert_eq!(revoked_status, LeaseStatus::Revoked);
+    assert_eq!(token_client.balance(&registry.address), 0);
+
+    let service_stats = registry.service_stats(&service_id);
+    assert_eq!(service_stats.settled_leases, 2);
+    assert_eq!(service_stats.settled_calls, 7);
+    assert_eq!(service_stats.total_payout, rate_per_call * 7);
+
+    LeaseShapeOutcome {
+        settled_deposit,
+        settled_provider_payout,
+        settled_consumer_refund,
+        settled_status,
+        early_cancel_deposit,
+        early_cancel_provider_payout,
+        early_cancel_consumer_refund,
+        early_cancel_status,
+        revoked_deposit,
+        revoked_consumer_refund,
+        revoked_status,
+        service_stats,
+    }
+}
+
+#[test]
+fn test_lifecycle_matrix_across_6_7_and_18_decimal_sep41_tokens() {
+    // 6-decimal token (e.g., USDC): 0.1 token/call = 100_000 base units.
+    let six_dec = run_lease_lifecycle_matrix(
+        &TokenBackend::CustomMock {
+            decimals: 6,
+            name: "Mock USDC",
+            symbol: "MUSDC",
+        },
+        100_000,
+    );
+    assert_eq!(six_dec.settled_deposit, 1_000_000);
+    assert_eq!(six_dec.settled_provider_payout, 400_000);
+    assert_eq!(six_dec.settled_consumer_refund, 600_000);
+
+    // 7-decimal token (Stellar standard): 0.1 token/call = 1_000_000 base units.
+    let seven_dec = run_lease_lifecycle_matrix(
+        &TokenBackend::CustomMock {
+            decimals: 7,
+            name: "KeyLease Mock Token",
+            symbol: "KLMOCK",
+        },
+        1_000_000,
+    );
+    assert_eq!(seven_dec.settled_deposit, 10_000_000);
+    assert_eq!(seven_dec.settled_provider_payout, 4_000_000);
+    assert_eq!(seven_dec.settled_consumer_refund, 6_000_000);
+
+    // 18-decimal token (e.g., ERC-20 style): 1e-9 token/call = 1_000_000_000 base units.
+    // Because MAX_RATE_PER_CALL is 1e12 base units, 18-decimal listings operate in
+    // sub-micro-token base-unit rates (at most 1e-6 whole tokens per call).
+    let eighteen_dec = run_lease_lifecycle_matrix(
+        &TokenBackend::CustomMock {
+            decimals: 18,
+            name: "Mock Wrapped ETH",
+            symbol: "MWETH",
+        },
+        1_000_000_000,
+    );
+    assert_eq!(eighteen_dec.settled_deposit, 10_000_000_000);
+    assert_eq!(eighteen_dec.settled_provider_payout, 4_000_000_000);
+    assert_eq!(eighteen_dec.settled_consumer_refund, 6_000_000_000);
+}
+
+#[test]
+fn test_same_lease_shapes_match_between_native_sac_and_sep41_tokens() {
+    // Compare identical base-unit lease shapes across the native SAC (7 decimals)
+    // and custom SEP-41 tokens with 6, 7, and 18 decimals: because the registry
+    // operates purely in token base units without scaling by `decimals()`,
+    // every backend must produce byte-for-byte identical escrow outcomes.
+    let shared_rate = 1_000_000i128;
+    let sac_outcome = run_lease_lifecycle_matrix(&TokenBackend::NativeSac, shared_rate);
+
+    for (decimals, name, symbol) in [
+        (6u32, "Mock USDC", "MUSDC"),
+        (7u32, "KeyLease Mock Token", "KLMOCK"),
+        (18u32, "Mock Wrapped ETH", "MWETH"),
+    ] {
+        let custom_outcome = run_lease_lifecycle_matrix(
+            &TokenBackend::CustomMock {
+                decimals,
+                name,
+                symbol,
+            },
+            shared_rate,
+        );
+        assert_eq!(
+            custom_outcome, sac_outcome,
+            "lease shape outcome for {decimals}-decimal SEP-41 token diverged from native SAC"
+        );
+    }
+}
+
+#[test]
+fn test_caps_apply_in_base_units_across_decimals_and_sac() {
+    // `MAX_RATE_PER_CALL` and `MAX_LEASE_DEPOSIT` are both 1_000_000_000_000 (10^12)
+    // in the token's smallest base unit (`decimals()` is never queried by the
+    // registry). Real-token consequence per decimal configuration:
+    //   - 6 decimals  (1 token = 10^6  base units): cap = 1,000,000 whole tokens
+    //   - 7 decimals  (1 token = 10^7  base units): cap =   100,000 whole tokens
+    //   - 18 decimals (1 token = 10^18 base units): cap =  0.000001 whole tokens
+    //     (so 1 whole 18-decimal token = 10^18 base units is rejected at listing).
+    let backends = [
+        TokenBackend::CustomMock {
+            decimals: 6,
+            name: "Mock USDC",
+            symbol: "MUSDC",
+        },
+        TokenBackend::CustomMock {
+            decimals: 7,
+            name: "KeyLease Mock Token",
+            symbol: "KLMOCK",
+        },
+        TokenBackend::CustomMock {
+            decimals: 18,
+            name: "Mock Wrapped ETH",
+            symbol: "MWETH",
+        },
+        TokenBackend::NativeSac,
+    ];
+
+    for backend in backends {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+
+        let admin = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let consumer = Address::generate(&env);
+
+        let (registry, token_id, token_client) =
+            setup_token_backend(&env, &backend, &admin, &consumer, MAX_LEASE_DEPOSIT);
+        let decimals = token_client.decimals();
+        let whole_token = 10i128.pow(decimals);
+
+        // Rate cap applies in base units regardless of token decimals.
+        assert_eq!(
+            registry.try_register_service(
+                &provider,
+                &(MAX_RATE_PER_CALL + 1),
+                &endpoint_hash(&env)
+            ),
+            Err(Ok(Error::RateTooHigh)),
+            "decimals={decimals}: MAX_RATE_PER_CALL + 1 must fail"
+        );
+        let max_rate_service =
+            registry.register_service(&provider, &MAX_RATE_PER_CALL, &endpoint_hash(&env));
+
+        // 1 call at MAX_RATE_PER_CALL hits MAX_LEASE_DEPOSIT exactly and succeeds.
+        let lease_at_cap = registry.create_lease(&consumer, &max_rate_service, &1, &3_600);
+        assert_eq!(
+            registry.get_lease(&lease_at_cap).locked_deposit,
+            MAX_LEASE_DEPOSIT
+        );
+
+        // Fund consumer for another lease so rejections come from the cap, not balance.
+        mint_backend_tokens(&env, &backend, &token_id, &consumer, MAX_LEASE_DEPOSIT + 1);
+        assert_eq!(
+            registry.try_create_lease(&consumer, &max_rate_service, &2, &3_600),
+            Err(Ok(Error::DepositTooLarge)),
+            "decimals={decimals}: 2 * MAX_RATE_PER_CALL exceeds MAX_LEASE_DEPOSIT"
+        );
+
+        // Composed product one base unit over MAX_LEASE_DEPOSIT (10_001 * 99_990_001).
+        let sub_rate_service = registry.register_service(&provider, &10_001, &endpoint_hash(&env));
+        assert_eq!(
+            registry.try_create_lease(&consumer, &sub_rate_service, &99_990_001, &3_600),
+            Err(Ok(Error::DepositTooLarge)),
+            "decimals={decimals}: MAX_LEASE_DEPOSIT + 1 must fail"
+        );
+
+        // Real-token consequence checks:
+        match decimals {
+            6 => {
+                // 1 whole 6-decimal token = 10^6 base units; 1,000,000 whole tokens == MAX_LEASE_DEPOSIT.
+                assert_eq!(whole_token, 1_000_000);
+                let one_token_svc =
+                    registry.register_service(&provider, &whole_token, &endpoint_hash(&env));
+                let million_tokens_lease =
+                    registry.create_lease(&consumer, &one_token_svc, &1_000_000, &3_600);
+                assert_eq!(
+                    registry.get_lease(&million_tokens_lease).locked_deposit,
+                    MAX_LEASE_DEPOSIT
+                );
+                assert_eq!(
+                    registry.try_create_lease(&consumer, &one_token_svc, &1_000_001, &3_600),
+                    Err(Ok(Error::DepositTooLarge))
+                );
+            }
+            7 => {
+                // 1 whole 7-decimal token = 10^7 base units; 100,000 whole tokens == MAX_LEASE_DEPOSIT.
+                assert_eq!(whole_token, 10_000_000);
+                let one_token_svc =
+                    registry.register_service(&provider, &whole_token, &endpoint_hash(&env));
+                let hundred_k_lease =
+                    registry.create_lease(&consumer, &one_token_svc, &100_000, &3_600);
+                assert_eq!(
+                    registry.get_lease(&hundred_k_lease).locked_deposit,
+                    MAX_LEASE_DEPOSIT
+                );
+                assert_eq!(
+                    registry.try_create_lease(&consumer, &one_token_svc, &100_001, &3_600),
+                    Err(Ok(Error::DepositTooLarge))
+                );
+            }
+            18 => {
+                // 1 whole 18-decimal token = 10^18 base units > MAX_RATE_PER_CALL (10^12),
+                // so a whole-token per-call rate cannot be registered at all; only
+                // sub-token base-unit rates (<= 10^-6 whole tokens) fit under the cap.
+                assert_eq!(whole_token, 1_000_000_000_000_000_000);
+                assert_eq!(
+                    registry.try_register_service(&provider, &whole_token, &endpoint_hash(&env)),
+                    Err(Ok(Error::RateTooHigh))
+                );
+            }
+            other => panic!("unexpected decimals {other} in matrix"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Differential test: quote_lease vs create_lease
+// ---------------------------------------------------------------------------
+
+/// Deterministic SplitMix64 PRNG so randomized differential tests need no
+/// external crate and remain reproducible across runs.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper_exclusive: u64) -> u64 {
+        self.next_u64() % upper_exclusive
+    }
+}
+
+#[derive(Default)]
+struct QuoteDiffCoverage {
+    valid: usize,
+    invalid_calls: usize,
+    invalid_duration: usize,
+    duration_too_long: usize,
+    service_not_found: usize,
+    service_inactive: usize,
+    invalid_rate: usize,
+    deposit_too_large: usize,
+    overflow: usize,
+}
+
+impl QuoteDiffCoverage {
+    fn record_error(&mut self, err: Error) {
+        match err {
+            Error::InvalidCalls => self.invalid_calls += 1,
+            Error::InvalidDuration => self.invalid_duration += 1,
+            Error::DurationTooLong => self.duration_too_long += 1,
+            Error::ServiceNotFound => self.service_not_found += 1,
+            Error::ServiceInactive => self.service_inactive += 1,
+            Error::InvalidRate => self.invalid_rate += 1,
+            Error::DepositTooLarge => self.deposit_too_large += 1,
+            Error::Overflow => self.overflow += 1,
+            other => panic!("unexpected error in differential quote/create test: {other:?}"),
+        }
+    }
+}
+
+struct QuoteCase {
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    ledger_time: u64,
+}
+
+fn verify_quote_create_equivalence(
+    env: &Env,
+    ctx: &Ctx,
+    case: &QuoteCase,
+    coverage: &mut QuoteDiffCoverage,
+    case_idx: usize,
+) {
+    let QuoteCase {
+        service_id,
+        requested_calls,
+        duration_secs,
+        ledger_time,
+    } = *case;
+    env.ledger().set_timestamp(ledger_time);
+
+    let leases_before = ctx.registry.lease_count();
+    let services_before = ctx.registry.service_count();
+    let consumer_bal_before = ctx.token.balance(&ctx.consumer);
+    let registry_bal_before = ctx.token.balance(&ctx.registry_id());
+    let service_key = DataKey::Service(service_id);
+    let service_exists = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&service_key)
+    });
+    let service_ttl_before =
+        service_exists.then(|| persistent_ttl(env, &ctx.registry_id(), &service_key));
+    let next_lease_key = DataKey::Lease(leases_before + 1);
+    let next_lease_existed_before = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&next_lease_key)
+    });
+
+    let quote_res = ctx
+        .registry
+        .try_quote_lease(&service_id, &requested_calls, &duration_secs);
+
+    // `quote_lease` must be a pure read: no new leases, no counter bump, no
+    // balance change, no events, and no TTL extension on the service entry.
+    assert_eq!(
+        ctx.registry.lease_count(),
+        leases_before,
+        "case {case_idx}: quote_lease mutated lease_count"
+    );
+    assert_eq!(
+        ctx.registry.service_count(),
+        services_before,
+        "case {case_idx}: quote_lease mutated service_count"
+    );
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_bal_before,
+        "case {case_idx}: quote_lease mutated consumer balance"
+    );
+    assert_eq!(
+        ctx.token.balance(&ctx.registry_id()),
+        registry_bal_before,
+        "case {case_idx}: quote_lease mutated registry balance"
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "case {case_idx}: quote_lease emitted events"
+    );
+    let next_lease_existed_after = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&next_lease_key)
+    });
+    assert_eq!(
+        next_lease_existed_after, next_lease_existed_before,
+        "case {case_idx}: quote_lease wrote a lease storage entry"
+    );
+    if let Some(ttl_before) = service_ttl_before {
+        let ttl_after = persistent_ttl(env, &ctx.registry_id(), &service_key);
+        assert_eq!(
+            ttl_after, ttl_before,
+            "case {case_idx}: quote_lease changed service TTL"
+        );
+    }
+
+    match quote_res {
+        Ok(Ok(quote)) => {
+            coverage.valid += 1;
+            // Ensure consumer holds enough tokens so valid quotes test
+            // deposit/expiry equivalence rather than test-setup poverty.
+            let current_bal = ctx.token.balance(&ctx.consumer);
+            if current_bal < quote.locked_deposit {
+                ctx.token
+                    .mint(&ctx.consumer, &(quote.locked_deposit - current_bal));
+            }
+            let bal_pre_create = ctx.token.balance(&ctx.consumer);
+
+            let lease_id = ctx.registry.create_lease(
+                &ctx.consumer,
+                &service_id,
+                &requested_calls,
+                &duration_secs,
+            );
+            let lease = ctx.registry.get_lease(&lease_id);
+
+            assert_eq!(
+                lease.locked_deposit, quote.locked_deposit,
+                "case {case_idx}: quoted deposit != created lease locked_deposit"
+            );
+            assert_eq!(
+                lease.expires_at, quote.expires_at,
+                "case {case_idx}: quoted expiry != created lease expires_at"
+            );
+            assert_eq!(
+                lease.allocated_calls, requested_calls,
+                "case {case_idx}: allocated_calls mismatch"
+            );
+            assert_eq!(
+                ctx.token.balance(&ctx.consumer),
+                bal_pre_create - quote.locked_deposit,
+                "case {case_idx}: consumer debit != quoted deposit"
+            );
+        }
+        Err(Ok(expected_err)) => {
+            coverage.record_error(expected_err);
+            let create_res = ctx.registry.try_create_lease(
+                &ctx.consumer,
+                &service_id,
+                &requested_calls,
+                &duration_secs,
+            );
+            assert_eq!(
+                create_res,
+                Err(Ok(expected_err)),
+                "case {case_idx}: create_lease error diverged from quote_lease \
+                 (service={service_id}, calls={requested_calls}, duration={duration_secs}, now={ledger_time})"
+            );
+            assert_eq!(
+                ctx.registry.lease_count(),
+                leases_before,
+                "case {case_idx}: failed create_lease bumped lease_count"
+            );
+        }
+        other => panic!("case {case_idx}: unexpected quote_lease outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn test_differential_quote_lease_matches_create_lease_over_randomized_inputs() {
+    const SEED: u64 = 0x5EED_0316_2026_0001;
+    let mut rng = SplitMix64(SEED);
+
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+
+    // Register services covering rate boundaries plus randomized rates.
+    let mut service_ids: [u64; 18] = [0; 18];
+    let fixed_rates: [i128; 8] = [
+        1,
+        2,
+        100,
+        10_001,
+        MAX_RATE_PER_CALL / 2,
+        MAX_RATE_PER_CALL / 2 + 1,
+        MAX_RATE_PER_CALL - 1,
+        MAX_RATE_PER_CALL,
+    ];
+    for (idx, rate) in fixed_rates.iter().enumerate() {
+        service_ids[idx] = register_service_at(&env, &ctx, *rate);
+    }
+    for slot in service_ids.iter_mut().skip(8).take(6) {
+        let random_rate = 1 + (rng.gen_range(MAX_RATE_PER_CALL as u64) as i128);
+        *slot = register_service_at(&env, &ctx, random_rate);
+    }
+
+    // Inactive service.
+    let inactive_id = register_service_at(&env, &ctx, 1_000);
+    ctx.registry
+        .set_service_active(&ctx.provider, &inactive_id, &false);
+    service_ids[14] = inactive_id;
+
+    // Seed two edge-case services in storage (zero rate & overflowing rate) to
+    // verify `InvalidRate` and `checked_mul` `Overflow` parity as well.
+    let zero_rate_id = register_service_at(&env, &ctx, 1);
+    let overflow_rate_id = register_service_at(&env, &ctx, 1);
+    env.as_contract(&ctx.registry_id(), || {
+        let mut zero_svc: Service = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Service(zero_rate_id))
+            .unwrap();
+        zero_svc.rate_per_call = 0;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Service(zero_rate_id), &zero_svc);
+
+        let mut overflow_svc: Service = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Service(overflow_rate_id))
+            .unwrap();
+        overflow_svc.rate_per_call = i128::MAX;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Service(overflow_rate_id), &overflow_svc);
+    });
+    service_ids[15] = zero_rate_id;
+    service_ids[16] = overflow_rate_id;
+    // Unknown service id.
+    service_ids[17] = 999_999;
+
+    let mut coverage = QuoteDiffCoverage::default();
+
+    // First check deterministic boundary combinations explicitly, then 220 seeded
+    // randomized cases mixing boundaries and uniform samples.
+    let explicit_cases: [(u64, u32, u64, u64); 12] = [
+        (service_ids[0], 0, 3_600, 1_000),
+        (service_ids[0], 10, 0, 1_000),
+        (service_ids[0], 10, MAX_LEASE_DURATION_SECS + 1, 1_000),
+        (service_ids[0], 10, MAX_LEASE_DURATION_SECS, 1_000),
+        (service_ids[14], 10, 3_600, 1_000),
+        (service_ids[17], 10, 3_600, 1_000),
+        (service_ids[15], 10, 3_600, 1_000),
+        (service_ids[16], 2, 3_600, 1_000),
+        (service_ids[3], 99_990_001, 3_600, 1_000),
+        (service_ids[7], 1, 3_600, 1_000),
+        (service_ids[7], 2, 3_600, 1_000),
+        (service_ids[0], 1, 1, u64::MAX),
+    ];
+    for (idx, &(service_id, requested_calls, duration_secs, ledger_time)) in
+        explicit_cases.iter().enumerate()
+    {
+        verify_quote_create_equivalence(
+            &env,
+            &ctx,
+            &QuoteCase {
+                service_id,
+                requested_calls,
+                duration_secs,
+                ledger_time,
+            },
+            &mut coverage,
+            idx,
+        );
+    }
+
+    for i in 0..220usize {
+        let service_id = service_ids[rng.gen_range(service_ids.len() as u64) as usize];
+        let requested_calls = match rng.gen_range(6) {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => u32::MAX,
+            4 => 1 + (rng.gen_range(10_000) as u32),
+            _ => 1 + (rng.next_u64() as u32),
+        };
+        let duration_secs = match rng.gen_range(6) {
+            0 => 0,
+            1 => 1,
+            2 => MAX_LEASE_DURATION_SECS,
+            3 => MAX_LEASE_DURATION_SECS + 1,
+            4 => 1 + rng.gen_range(MAX_LEASE_DURATION_SECS),
+            _ => 1 + rng.gen_range(MAX_LEASE_DURATION_SECS * 2),
+        };
+        let ledger_time = match rng.gen_range(5) {
+            0 => 0,
+            1 => u64::MAX - MAX_LEASE_DURATION_SECS,
+            2 => u64::MAX - (rng.gen_range(MAX_LEASE_DURATION_SECS) + 1),
+            3 => u64::MAX,
+            _ => rng.gen_range(10_000_000),
+        };
+        verify_quote_create_equivalence(
+            &env,
+            &ctx,
+            &QuoteCase {
+                service_id,
+                requested_calls,
+                duration_secs,
+                ledger_time,
+            },
+            &mut coverage,
+            explicit_cases.len() + i,
+        );
+    }
+
+    assert!(coverage.valid > 0, "expected valid quote/create cases");
+    assert!(coverage.invalid_calls > 0, "expected InvalidCalls cases");
+    assert!(
+        coverage.invalid_duration > 0,
+        "expected InvalidDuration cases"
+    );
+    assert!(
+        coverage.duration_too_long > 0,
+        "expected DurationTooLong cases"
+    );
+    assert!(
+        coverage.service_not_found > 0,
+        "expected ServiceNotFound cases"
+    );
+    assert!(
+        coverage.service_inactive > 0,
+        "expected ServiceInactive cases"
+    );
+    assert!(coverage.invalid_rate > 0, "expected InvalidRate cases");
+    assert!(
+        coverage.deposit_too_large > 0,
+        "expected DepositTooLarge cases"
+    );
+    assert!(coverage.overflow > 0, "expected Overflow cases");
+
+    // Also verify TokenNotSet parity over randomized valid-shape inputs when no
+    // escrow token is configured on the registry.
+    let no_token_env = Env::default();
+    no_token_env.mock_all_auths();
+    let admin = Address::generate(&no_token_env);
+    let provider = Address::generate(&no_token_env);
+    let consumer = Address::generate(&no_token_env);
+    let registry_id = no_token_env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(&no_token_env, &registry_id);
+    registry.init(&admin);
+    let sid = registry.register_service(&provider, &RATE, &endpoint_hash(&no_token_env));
+
+    for _ in 0..15 {
+        let calls = 1 + (rng.gen_range(500) as u32);
+        let duration = 1 + rng.gen_range(MAX_LEASE_DURATION_SECS);
+        let now = rng.gen_range(10_000_000);
+        no_token_env.ledger().set_timestamp(now);
+        assert_eq!(
+            registry.try_quote_lease(&sid, &calls, &duration),
+            Err(Ok(Error::TokenNotSet))
+        );
+        assert_eq!(
+            registry.try_create_lease(&consumer, &sid, &calls, &duration),
+            Err(Ok(Error::TokenNotSet))
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Revocation re-entrancy and single-attestor settlement (#250-#253)
+// ---------------------------------------------------------------------------
+
+/// #250. A hostile token calls back into `revoke_expired_lease` while the
+/// refund is being transferred.
+///
+/// Soroban forbids a contract from being re-entered while it is on the call
+/// stack, so the host rejects the callback before the registry runs: the
+/// token observes a host error, not a registry error code. The registry's own
+/// guard is the checks-effects-interactions order (lease marked settled and
+/// revoked before the transfer), which this test shows by the lease ending
+/// `Revoked` with one refund, and by a later direct revoke returning
+/// `LeaseAlreadySettled`.
+#[test]
+fn test_reentrant_revoke_is_rejected_and_refunds_exactly_once() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    let registry_before = ctx.token.balance(&ctx.registry_id());
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let deposit = RATE * 10;
+    assert_eq!(
+        ctx.token.balance(&ctx.registry_id()),
+        registry_before + deposit
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - deposit);
+
+    ctx.token.arm_reentry(
+        &ctx.registry_id(),
+        &ReentryTarget::RevokeExpiredLease(ctx.consumer.clone(), lease_id),
+    );
+    env.ledger().set_timestamp(4_600 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_id);
+
+    // The callback was rejected, by the host rather than by registry code.
+    assert!(ctx.token.blocked());
+    assert_eq!(ctx.token.reentry_error(), None);
+
+    // Exactly one refund; the escrow is back to its value before the lease.
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), registry_before);
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Revoked);
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+
+    // The state committed before the transfer is what a second revoke hits.
+    assert_eq!(
+        ctx.registry
+            .try_revoke_expired_lease(&ctx.consumer, &lease_id),
+        Err(Ok(Error::LeaseAlreadySettled))
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+}
+
+/// An attestation over its own fields, signed with `seed`.
+fn signed_attestation(
+    env: &Env,
+    registry: &Address,
+    seed: &[u8; 32],
+    lease_id: u64,
+    service_id: u64,
+    verified_calls: u32,
+    valid_until: u64,
+) -> UsageAttestation {
+    let sig = sign_usage_for_seed(
+        env,
+        registry,
+        seed,
+        lease_id,
+        service_id,
+        verified_calls,
+        valid_until,
+    );
+    UsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls,
+        valid_until,
+        signature: sig.signature,
+    }
+}
+
+fn attestor_key(env: &Env, seed: &[u8; 32]) -> Option<BytesN<32>> {
+    Some(BytesN::from_array(
+        env,
+        &test_ed25519::pubkey_from_seed(seed),
+    ))
+}
+
+const ATTESTOR_A: [u8; 32] = [11u8; 32];
+const ATTESTOR_B: [u8; 32] = [22u8; 32];
+
+/// A lease on a service whose attestor is `seed`, past expiry so it can be
+/// settled. Returns `(ctx, service_id, lease_id)`.
+fn attested_lease<'a>(env: &'a Env, seed: &[u8; 32]) -> (Ctx<'a>, u64, u64) {
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(env);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &attestor_key(env, seed));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    (ctx, service_id, lease_id)
+}
+
+/// Snapshot of everything a rejected settlement must leave unchanged.
+fn settle_state(ctx: &Ctx, lease_id: u64) -> (Lease, LeaseStatus, i128, i128, i128) {
+    (
+        ctx.registry.get_lease(&lease_id),
+        ctx.registry.lease_status(&lease_id),
+        ctx.token.balance(&ctx.registry_id()),
+        ctx.token.balance(&ctx.provider),
+        ctx.token.balance(&ctx.consumer),
+    )
+}
+
+/// #251. Each of `lease_id`, `service_id` and `verified_calls` is checked
+/// against the call independently. Every mismatched attestation is validly
+/// signed by the configured attestor over its own fields, so the mismatch is
+/// the only reason it can fail.
+#[test]
+fn test_attestation_mismatch_table() {
+    let env = Env::default();
+    let (ctx, service_id, lease_id) = attested_lease(&env, &ATTESTOR_A);
+    let valid_until = env.ledger().timestamp() + 100;
+    let calls = 7u32;
+
+    let cases: [(&str, u64, u64, u32); 3] = [
+        ("lease_id", lease_id + 1, service_id, calls),
+        ("service_id", lease_id, service_id + 1, calls),
+        ("verified_calls", lease_id, service_id, calls - 1),
+    ];
+    for (field, att_lease, att_service, att_calls) in cases {
+        let before = settle_state(&ctx, lease_id);
+        let attestation = signed_attestation(
+            &env,
+            &ctx.registry_id(),
+            &ATTESTOR_A,
+            att_lease,
+            att_service,
+            att_calls,
+            valid_until,
+        );
+        assert_eq!(
+            ctx.registry
+                .try_settle_lease_attested(&ctx.provider, &lease_id, &calls, &attestation),
+            Err(Ok(Error::AttestationMismatch)),
+            "mismatched {field} must be rejected"
+        );
+        assert_eq!(
+            settle_state(&ctx, lease_id),
+            before,
+            "{field}: state changed"
+        );
+        assert!(
+            env.events().all().events().is_empty(),
+            "{field}: event emitted"
+        );
+    }
+
+    // Right fields, but signed by a key that is not the service's attestor:
+    // the host signature check aborts the call before any write.
+    let before = settle_state(&ctx, lease_id);
+    let wrong_key = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_B,
+        lease_id,
+        service_id,
+        calls,
+        valid_until,
+    );
+    assert!(ctx
+        .registry
+        .try_settle_lease_attested(&ctx.provider, &lease_id, &calls, &wrong_key)
+        .is_err());
+    assert_eq!(settle_state(&ctx, lease_id), before);
+
+    // Control: every field matches and the attestor signed it.
+    let valid = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        calls,
+        valid_until,
+    );
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &lease_id, &calls, &valid);
+    assert_eq!(ctx.registry.get_lease(&lease_id).used_calls, calls);
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Settled);
+}
+
+/// #252. `valid_until` is inclusive: accepted when it equals the ledger
+/// timestamp, `AttestationStale` one second earlier.
+#[test]
+fn test_attestation_valid_until_boundary() {
+    let env = Env::default();
+    let (ctx, service_id, lease_id) = attested_lease(&env, &ATTESTOR_A);
+    let now = env.ledger().timestamp();
+
+    let stale = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        4,
+        now - 1,
+    );
+    let before = settle_state(&ctx, lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_settle_lease_attested(&ctx.provider, &lease_id, &4, &stale),
+        Err(Ok(Error::AttestationStale))
+    );
+    assert!(env.events().all().events().is_empty());
+    // Still expired and unsettled, so still settleable.
+    assert_eq!(settle_state(&ctx, lease_id), before);
+    assert_eq!(before.1, LeaseStatus::Expired);
+    assert!(!before.0.settled);
+
+    let at_boundary = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        4,
+        now,
+    );
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &lease_id, &4, &at_boundary);
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+    assert_eq!(ctx.registry.get_lease(&lease_id).used_calls, 4);
+}
+
+/// #253. Rotating a service from attestor A to B makes A's signatures
+/// unusable, B's usable, and clearing the attestor re-enables plain
+/// `settle_lease`.
+#[test]
+fn test_attestor_rotation_invalidates_previous_attestor() {
+    let env = Env::default();
+    let (ctx, service_id, first) = attested_lease(&env, &ATTESTOR_A);
+    let now = env.ledger().timestamp();
+    let valid_until = now + 100;
+
+    // Lease 1 settles with A.
+    let a1 = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        first,
+        service_id,
+        5,
+        valid_until,
+    );
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &first, &5, &a1);
+    assert!(ctx.registry.get_lease(&first).settled);
+
+    // Lease 2: rotate to B. A's attestation for it no longer verifies.
+    let second = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &60);
+    env.ledger().set_timestamp(now + 60);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &attestor_key(&env, &ATTESTOR_B));
+    let a2 = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        second,
+        service_id,
+        6,
+        valid_until,
+    );
+    let before = settle_state(&ctx, second);
+    assert!(ctx
+        .registry
+        .try_settle_lease_attested(&ctx.provider, &second, &6, &a2)
+        .is_err());
+    assert_eq!(settle_state(&ctx, second), before);
+
+    let b2 = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_B,
+        second,
+        service_id,
+        6,
+        valid_until,
+    );
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &second, &6, &b2);
+    assert!(ctx.registry.get_lease(&second).settled);
+
+    // Lease 3: with an attestor set, plain settle is refused; clearing it
+    // makes plain settle work again.
+    let third = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &60);
+    env.ledger().set_timestamp(now + 120);
+    assert_eq!(
+        ctx.registry.try_settle_lease(&ctx.provider, &third, &3),
+        Err(Ok(Error::AttestationRequired))
+    );
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &None);
+    ctx.registry.settle_lease(&ctx.provider, &third, &3);
+    assert!(ctx.registry.get_lease(&third).settled);
+    assert_eq!(ctx.registry.get_lease(&third).used_calls, 3);
+}
+
+// ---------------------------------------------------------------------------
+// set_service_attestor authorization, events and error paths (#254)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_set_service_attestor_rejects_non_provider_and_unknown_service_without_event() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let outsider = Address::generate(&env);
+    let key = attestor_key(&env, &ATTESTOR_A);
+
+    // A caller that is not the service's provider gets Unauthorized and no event.
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&outsider, &service_id, &key),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+
+    // The provider of one service cannot set another provider's attestor.
+    let other_service =
+        ctx.registry
+            .register_service(&Address::generate(&env), &RATE, &endpoint_hash(&env));
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&ctx.provider, &other_service, &key),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&other_service), None);
+
+    // An unknown service fails with ServiceNotFound and emits nothing.
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&ctx.provider, &(service_id + 10), &key),
+        Err(Ok(Error::ServiceNotFound))
+    );
+    assert!(env.events().all().events().is_empty());
+}
+
+#[test]
+fn test_set_service_attestor_emits_event_on_set_rotate_and_clear() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let key_a = attestor_key(&env, &ATTESTOR_A);
+    let key_b = attestor_key(&env, &ATTESTOR_B);
+
+    // Setting a key announces it with service_attestor_set.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &key_a);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceAttestorSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            attestor: key_a.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), key_a);
+
+    // Rotating announces the new key.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &key_b);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceAttestorSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            attestor: key_b.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), key_b);
+
+    // Clearing announces an absent attestor and removes the requirement.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &None);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceAttestorSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            attestor: None,
+        },
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+}
+
+#[test]
+fn test_set_service_attestor_rejects_zero_key_and_keeps_valid_and_clear_paths() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let zero = BytesN::from_array(&env, &[0u8; 32]);
+
+    // An all-zero key cannot verify any Ed25519 signature, so it is rejected
+    // without writing storage or emitting an event.
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&ctx.provider, &service_id, &Some(zero)),
+        Err(Ok(Error::InvalidAttestorKey))
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    assert!(env.events().all().events().is_empty());
+
+    // A valid nonzero key still configures the attestor.
+    let valid = attestor_key(&env, &ATTESTOR_A);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &valid);
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), valid);
+
+    // One nonzero byte anywhere is enough to be a real key.
+    let mut single_nonzero = [0u8; 32];
+    single_nonzero[31] = 1;
+    let single_key = Some(BytesN::from_array(&env, &single_nonzero));
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &single_key);
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), single_key);
+
+    // None still clears the attestor.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &None);
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+}
+
+#[test]
+fn test_protocol_constants_view_pins_every_constant_without_ttl_extension() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    advance_until_bump_is_due(&env, LEDGER_BUMP_EXTEND);
+
+    let constants = ctx.registry.get_protocol_constants();
+    assert_eq!(
+        constants,
+        crate::ProtocolConstants {
+            settle_grace_period_secs: crate::SETTLE_GRACE_PERIOD_SECS,
+            challenge_window_secs: crate::CHALLENGE_WINDOW_SECS,
+            upgrade_delay_secs: crate::UPGRADE_DELAY_SECS,
+            admin_transfer_window_secs: crate::ADMIN_TRANSFER_WINDOW_SECS,
+            max_lease_duration_secs: crate::MAX_LEASE_DURATION_SECS,
+            max_lease_deposit: crate::MAX_LEASE_DEPOSIT,
+            max_rate_per_call: crate::MAX_RATE_PER_CALL,
+            max_protocol_fee_bps: crate::MAX_PROTOCOL_FEE_BPS,
+            basis_points_denominator: crate::BASIS_POINTS_DENOMINATOR,
+            max_page_size: crate::MAX_PAGE_SIZE,
+            max_revoke_batch: crate::MAX_REVOKE_BATCH,
+            max_bump_batch: crate::MAX_BUMP_BATCH,
+            max_finalize_batch: crate::MAX_FINALIZE_BATCH,
+            max_attestor_set_size: crate::MAX_ATTESTOR_SET_SIZE,
+        }
+    );
+    assert_eq!(constants.settle_grace_period_secs, 86_400);
+    assert_eq!(constants.challenge_window_secs, 86_400);
+    assert_eq!(constants.upgrade_delay_secs, 86_400);
+    assert_eq!(constants.admin_transfer_window_secs, 604_800);
+    assert_eq!(constants.max_lease_duration_secs, 2_592_000);
+    assert_eq!(constants.max_lease_deposit, 1_000_000_000_000);
+    assert_eq!(constants.max_rate_per_call, 1_000_000_000_000);
+    assert_eq!(constants.max_protocol_fee_bps, 1_000);
+    assert_eq!(constants.basis_points_denominator, 10_000);
+    assert_eq!(constants.max_page_size, 100);
+    assert_eq!(constants.max_revoke_batch, 12);
+    assert_eq!(constants.max_bump_batch, 20);
+    assert_eq!(constants.max_finalize_batch, 5);
+    assert_eq!(constants.max_attestor_set_size, 16);
+
+    // The view is pure: it reads no storage and extends no TTL.
+    let (bumps, writes, rent) = last_invocation(&env);
+    assert_eq!(bumps, 0, "get_protocol_constants extended a storage TTL");
+    assert_eq!(writes, 0, "get_protocol_constants wrote the ledger");
+    assert_eq!(rent, 0, "get_protocol_constants charged the caller rent");
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end attested settlement (#266)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_attested_settlement_matches_plain_settlement_payout_fee_and_refund() {
+    let seed = [42u8; 32];
+    let calls = 6u32;
+
+    // --- Attested settlement with a real Ed25519 signature ---
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let fee_recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(fee_recipient.clone()));
+
+    // Generate the attestor's Ed25519 key pair and register its public key.
+    let public_key_bytes = test_ed25519::pubkey_from_seed(&seed);
+    let public_key = BytesN::from_array(&env, &public_key_bytes);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &Some(public_key));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = env.ledger().timestamp() + 100;
+
+    // Build the canonical message and sign its raw bytes with Ed25519.
+    let message = usage_attestation_message(
+        &env,
+        &ctx.registry_id(),
+        lease_id,
+        service_id,
+        calls,
+        valid_until,
+    );
+    let len = message.len() as usize;
+    let mut buf = [0u8; 128];
+    message.copy_into_slice(&mut buf[..len]);
+    let (signer, signature) = test_ed25519::sign(&seed, &buf[..len]);
+    assert_eq!(signer, public_key_bytes);
+    let attestation = UsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: calls,
+        valid_until,
+        signature: BytesN::from_array(&env, &signature),
+    };
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &lease_id, &calls, &attestation);
+
+    // The lease settles and the proposal splits escrow like a plain settlement.
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+    let attested = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(attested.verified_calls, calls);
+    assert_eq!(attested.payout, 585);
+    assert_eq!(attested.refund, 400);
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+    let attested_split = (
+        ctx.token.balance(&ctx.provider),
+        ctx.token.balance(&fee_recipient),
+        ctx.token.balance(&ctx.consumer),
+    );
+    assert_eq!(attested_split, (585, 15, FUNDING - 600));
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+
+    // --- Plain settlement with identical inputs ---
+    let env_plain = Env::default();
+    env_plain.ledger().set_timestamp(1_000);
+    let (ctx_plain, service_plain) = setup_with_service(&env_plain);
+    let fee_recipient_plain = Address::generate(&env_plain);
+    ctx_plain
+        .registry
+        .set_protocol_fee(&ctx_plain.admin, &250, &Some(fee_recipient_plain.clone()));
+    let lease_plain =
+        ctx_plain
+            .registry
+            .create_lease(&ctx_plain.consumer, &service_plain, &10, &3_600);
+    env_plain.ledger().set_timestamp(1_000 + 3_600);
+    ctx_plain
+        .registry
+        .settle_lease(&ctx_plain.provider, &lease_plain, &calls);
+    let plain = ctx_plain.registry.get_settlement(&lease_plain);
+    finalize_after_challenge_window(&env_plain, &ctx_plain, &lease_plain);
+    let plain_split = (
+        ctx_plain.token.balance(&ctx_plain.provider),
+        ctx_plain.token.balance(&fee_recipient_plain),
+        ctx_plain.token.balance(&ctx_plain.consumer),
+    );
+
+    assert_eq!(attested.payout, plain.payout);
+    assert_eq!(attested.refund, plain.refund);
+    assert_eq!(attested_split, plain_split);
+}
+
+#[test]
+fn test_attested_settlement_rejects_missing_attestor_and_plain_settlement_when_attested() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+
+    // A service with no attestor rejects the attested entry point.
+    let unattested_attempt = UsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 5,
+        valid_until: env.ledger().timestamp(),
+        signature: BytesN::from_array(&env, &[0u8; 64]),
+    };
+    let before = settle_state(&ctx, lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_settle_lease_attested(&ctx.provider, &lease_id, &5, &unattested_attempt),
+        Err(Ok(Error::AttestorNotConfigured))
+    );
+    assert_eq!(settle_state(&ctx, lease_id), before);
+    assert!(env.events().all().events().is_empty());
+
+    // Once the service has an attestor, plain settle_lease is refused.
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &attestor_key(&env, &ATTESTOR_A));
+    let before = settle_state(&ctx, lease_id);
+    assert_eq!(
+        ctx.registry.try_settle_lease(&ctx.provider, &lease_id, &5),
+        Err(Ok(Error::AttestationRequired))
+    );
+    assert_eq!(settle_state(&ctx, lease_id), before);
+    assert!(env.events().all().events().is_empty());
+}
+
+#[test]
+fn usage_delegate_is_revocable_and_cleared_on_transfer() {
+    let env = Env::default();
+    let (ctx, service) = setup_with_service(&env);
+    let r = &ctx.registry;
+    let id = r.create_lease(&ctx.consumer, &service, &5, &100);
+    let delegate = Address::generate(&env);
+    assert_eq!(r.get_usage_delegate(&id), None);
+    for value in [Some(delegate.clone()), None, Some(delegate.clone())] {
+        r.set_usage_delegate(&ctx.consumer, &id, &value);
+        assert_authorized_only_by(&env, &ctx.consumer);
+        assert_single_event(
+            &env,
+            &ctx.registry_id(),
+            &crate::UsageDelegateChanged {
+                schema_version: EVENT_SCHEMA_VERSION,
+                lease_id: id,
+                consumer: ctx.consumer.clone(),
+                delegate: value.clone(),
+            },
+        );
+        assert_eq!(r.get_usage_delegate(&id), value);
+    }
+    assert_eq!(
+        r.try_set_usage_delegate(&delegate, &id, &None),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        r.try_transfer_lease(&delegate, &id, &delegate),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        r.try_request_early_cancel(&delegate, &id),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        r.try_settle_lease(&delegate, &id, &5),
+        Err(Ok(Error::Unauthorized))
+    );
+    let owner = Address::generate(&env);
+    r.transfer_lease(&ctx.consumer, &id, &owner);
+    assert_eq!(r.get_usage_delegate(&id), None);
+    assert_eq!(r.get_lease(&id).consumer, owner);
+}
+
+#[test]
+fn usage_delegate_cannot_challenge_or_collect_refunds() {
+    let env = Env::default();
+    let (ctx, service) = setup_with_service(&env);
+    let r = &ctx.registry;
+    let delegate = Address::generate(&env);
+    let a = r.create_lease(&ctx.consumer, &service, &5, &100);
+    let b = r.create_lease(&ctx.consumer, &service, &5, &100);
+    for id in [a, b] {
+        r.set_usage_delegate(&ctx.consumer, &id, &Some(delegate.clone()));
+    }
+    env.ledger().set_timestamp(100);
+    assert_eq!(r.get_usage_delegate(&a), None);
+    r.settle_lease(&ctx.provider, &a, &2);
+    assert_eq!(
+        r.try_challenge_settlement(&delegate, &a, &endpoint_hash(&env)),
+        Err(Ok(Error::Unauthorized))
+    );
+    env.ledger().set_timestamp(100 + GRACE);
+    assert_eq!(
+        r.try_revoke_expired_lease(&delegate, &b),
+        Err(Ok(Error::Unauthorized))
+    );
+    r.revoke_expired_lease(&ctx.consumer, &b);
+    assert_eq!(ctx.token.balance(&delegate), 0);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - 5 * RATE);
+}
+
+#[test]
+fn refund_batch_validates_every_id_before_releasing_escrow() {
+    let env = Env::default();
+    let (ctx, service) = setup_with_service(&env);
+    let r = &ctx.registry;
+    let a = r.create_lease(&ctx.consumer, &service, &2, &100);
+    let b = r.create_lease(&ctx.consumer, &service, &3, &101);
+    let c = r.create_lease(&ctx.consumer, &service, &4, &100);
+    r.transfer_lease(&ctx.consumer, &c, &ctx.admin);
+    env.ledger().set_timestamp(100 + GRACE);
+    for (ids, error) in [
+        (Vec::new(&env), Error::InvalidBatchSize),
+        (
+            Vec::from_array(&env, [a; crate::MAX_REVOKE_BATCH as usize + 1]),
+            Error::InvalidBatchSize,
+        ),
+        (Vec::from_array(&env, [a, a]), Error::DuplicateLeaseId),
+        (Vec::from_array(&env, [a, b]), Error::RevokeWindowNotElapsed),
+        (Vec::from_array(&env, [a, c]), Error::Unauthorized),
+        (Vec::from_array(&env, [a, 999]), Error::LeaseNotFound),
+    ] {
+        assert_eq!(
+            r.try_revoke_expired_leases(&ctx.consumer, &ids),
+            Err(Ok(error))
+        );
+        assert_eq!(r.locked_balance(&a), 2 * RATE);
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), 9 * RATE);
+    }
+    env.ledger().set_timestamp(101 + GRACE);
+    let ids = Vec::from_array(&env, [b, a]);
+    r.revoke_expired_leases(&ctx.consumer, &ids);
+    assert_authorized_only_by(&env, &ctx.consumer);
+    let mut expected = Vec::new(&env);
+    for (lease_id, refund) in [(b, 3 * RATE), (a, 2 * RATE)] {
+        let event = LeaseRevoked {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            consumer: ctx.consumer.clone(),
+            refund,
+        };
+        expected.push_back((ctx.registry_id(), event.topics(&env), event.data(&env)));
+    }
+    assert_eq!(env.events().all(), expected);
+    for id in ids.iter() {
+        assert_eq!(r.lease_status(&id), LeaseStatus::Revoked);
+        assert_eq!(r.locked_balance(&id), 0);
+    }
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - 4 * RATE);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 4 * RATE);
+    assert_eq!(
+        r.try_revoke_expired_leases(&ctx.consumer, &ids),
+        Err(Ok(Error::LeaseAlreadySettled))
+    );
+}
+
+#[test]
+fn challenge_index_tracks_open_cases_in_id_order() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let r = &ctx.registry;
+    let empty = r.get_challenged_leases(&0, &1);
+    assert!(empty.done && empty.lease_ids.is_empty());
+    let a = lease_with_proposed_settlement(&env, &ctx);
+    let b = lease_with_proposed_settlement(&env, &ctx);
+    for id in [b, a] {
+        r.challenge_settlement(&ctx.consumer, &id, &endpoint_hash(&env));
+    }
+    let first = r.get_challenged_leases(&0, &1);
+    assert_eq!(first.lease_ids, Vec::from_array(&env, [a]));
+    assert!(!first.done);
+    let last = r.get_challenged_leases(&first.next, &1);
+    assert_eq!(last.lease_ids, Vec::from_array(&env, [b]));
+    assert!(last.done);
+    r.cancel_challenge(&ctx.consumer, &a);
+    assert_eq!(r.get_challenged_leases(&0, &2).lease_ids, last.lease_ids);
+    r.resolve_challenge(&ctx.admin, &b, &true);
+    assert_eq!(r.get_challenged_leases(&0, &2), empty);
+}
+
+#[test]
+fn challenge_index_skips_stale_candidates_across_bitmap_boundaries_without_rent() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = lease_with_proposed_settlement(&env, &ctx);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &id, &endpoint_hash(&env));
+    env.as_contract(&ctx.registry_id(), || {
+        let mut record = storage::peek_settlement(&env, id).unwrap();
+        storage::index_challenge(&env, 63, true);
+        for other in [64, 4096, u64::MAX] {
+            record.lease_id = other;
+            storage::save_settlement(&env, &record);
+            storage::index_challenge(&env, other, true);
+        }
+    });
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + LEDGERS_PAST_BUMP_THRESHOLD);
+    let ttl = |key| persistent_ttl(&env, &ctx.registry_id(), &key);
+    let before = (ttl(DataKey::Challenges(0, 0)), ttl(DataKey::Settlement(id)));
+    let page = ctx.registry.get_challenged_leases(&0, &2);
+    assert_eq!(page.lease_ids, Vec::from_array(&env, [id]));
+    assert_eq!(page.next, 63);
+    assert!(!page.done);
+    let last = ctx.registry.get_challenged_leases(&page.next, &3);
+    assert_eq!(last.lease_ids, Vec::from_array(&env, [64, 4096, u64::MAX]));
+    assert!(last.done);
+    assert!(ctx.registry.get_challenged_leases(&last.next, &1).done);
+    assert_eq!(
+        before,
+        (ttl(DataKey::Challenges(0, 0)), ttl(DataKey::Settlement(id)))
+    );
+}
+
+#[test]
+fn active_pages_advance_across_inactive_ranges_without_rent() {
+    let env = Env::default();
+    let (ctx, a) = setup_with_service(&env);
+    let b = register_default_service(&env, &ctx);
+    let c = register_default_service(&env, &ctx);
+    let r = &ctx.registry;
+    for id in [a, b] {
+        r.set_service_active(&ctx.provider, &id, &false);
+    }
+    for limit in [0, MAX_PAGE_SIZE + 1] {
+        assert_eq!(
+            r.try_get_active_services(&0, &limit),
+            Err(Ok(Error::InvalidLimit))
+        );
+        assert_eq!(
+            r.try_get_challenged_leases(&0, &limit),
+            Err(Ok(Error::InvalidLimit))
+        );
+    }
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + LEDGERS_PAST_BUMP_THRESHOLD);
+    let ttl = |id| persistent_ttl(&env, &ctx.registry_id(), &DataKey::Service(id));
+    let before = (ttl(a), ttl(c));
+    let first = r.get_active_services(&0, &2);
+    assert!(first.services.is_empty() && !first.done);
+    assert_eq!(first.next_start, c);
+    let last = r.get_active_services(&first.next_start, &MAX_PAGE_SIZE);
+    assert_eq!(last.services.len(), 1);
+    assert_eq!(last.services.get(0).unwrap().service_id, c);
+    assert!(last.done);
+    assert_eq!(before, (ttl(a), ttl(c)));
+    assert_eq!(r.get_services(&0, &3).services.len(), 3);
+}
+
+#[test]
+fn refund_batch_accepts_the_full_limit() {
+    let env = Env::default();
+    let (ctx, service) = setup_with_service(&env);
+    let mut ids = Vec::new(&env);
+    for _ in 0..crate::MAX_REVOKE_BATCH {
+        ids.push_back(ctx.registry.create_lease(&ctx.consumer, &service, &1, &100));
+    }
+    env.ledger().set_timestamp(100 + GRACE);
+    ctx.registry.revoke_expired_leases(&ctx.consumer, &ids);
+    assert_eq!(
+        env.events().all().events().len(),
+        crate::MAX_REVOKE_BATCH as usize
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+#[test]
+fn sparse_challenge_pages_resume_within_the_ledger_footprint() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = lease_with_proposed_settlement(&env, &ctx);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &id, &endpoint_hash(&env));
+    for n in 1..=15 {
+        env.as_contract(&ctx.registry_id(), || {
+            let mut record = storage::peek_settlement(&env, id).unwrap();
+            record.lease_id = n << 60;
+            storage::save_settlement(&env, &record);
+            storage::index_challenge(&env, record.lease_id, true);
+        });
+    }
+    let mut cursor = 0;
+    let mut seen = std::vec::Vec::new();
+    loop {
+        let page = ctx.registry.get_challenged_leases(&cursor, &MAX_PAGE_SIZE);
+        seen.extend(page.lease_ids.iter());
+        if page.done {
+            break;
+        }
+        assert!(page.next > cursor);
+        cursor = page.next;
+    }
+    assert!(cursor > 0);
+    assert_eq!(seen[0], id);
+    assert_eq!(
+        seen[1..],
+        (1u64..=15).map(|n| n << 60).collect::<std::vec::Vec<_>>()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Preview views
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_preview_settlement_matches_saved_proposal() {
+    // Zero, partial and full calls, each previewed then settled for real:
+    // the preview must equal the proposal `settle_lease` saves.
+    for verified_calls in [0u32, 4, 10] {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let ctx = setup(&env);
+        let service_id = register_default_service(&env, &ctx);
+        let lease_id = ctx
+            .registry
+            .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+        env.ledger().set_timestamp(4_601);
+        let preview = ctx.registry.preview_settlement(&lease_id, &verified_calls);
+        assert_eq!(preview.lease_id, lease_id);
+        assert_eq!(preview.verified_calls, verified_calls);
+        assert_eq!(preview.earned, RATE * verified_calls as i128);
+        assert_eq!(preview.protocol_fee, 0);
+        assert_eq!(preview.payout, preview.earned);
+        assert_eq!(preview.refund, RATE * (10 - verified_calls) as i128);
+        assert_eq!(preview.challengeable_until, 4_601 + CHALLENGE_WINDOW_SECS);
+        // The preview proposed nothing.
+        assert!(!ctx.registry.get_lease(&lease_id).settled);
+
+        ctx.registry
+            .settle_lease(&ctx.provider, &lease_id, &verified_calls);
+        let settlement = ctx.registry.get_settlement(&lease_id);
+        assert_eq!(settlement.verified_calls, preview.verified_calls);
+        assert_eq!(settlement.payout, preview.payout);
+        assert_eq!(settlement.refund, preview.refund);
+        assert_eq!(settlement.challengeable_until, preview.challengeable_until);
+    }
+}
+
+#[test]
+fn test_preview_settlement_with_nonzero_fee_matches_saved_proposal() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let recipient = Address::generate(&env);
+    // 2.5% of the 600 earned below is exactly 15, no rounding ambiguity.
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &250, &Some(recipient));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    env.ledger().set_timestamp(4_601);
+    let preview = ctx.registry.preview_settlement(&lease_id, &6);
+    assert_eq!(preview.earned, RATE * 6);
+    assert_eq!(preview.protocol_fee, 15);
+    assert_eq!(preview.payout, RATE * 6 - 15);
+    assert_eq!(preview.refund, RATE * 4);
+
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+    let settlement = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(settlement.payout, preview.payout);
+    assert_eq!(settlement.refund, preview.refund);
+    assert_eq!(settlement.challengeable_until, preview.challengeable_until);
+}
+
+#[test]
+fn test_preview_settlement_reports_the_same_errors_as_settle_lease() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Unknown lease, over-allotment calls, and not-yet-settleable all match.
+    assert_eq!(
+        ctx.registry.try_preview_settlement(&999, &0),
+        Err(Ok(Error::LeaseNotFound))
+    );
+    assert_eq!(
+        ctx.registry.try_preview_settlement(&lease_id, &11),
+        Err(Ok(Error::InvalidCalls))
+    );
+    assert_eq!(
+        ctx.registry.try_preview_settlement(&lease_id, &4),
+        Err(Ok(Error::LeaseNotSettleable))
+    );
+    // A fully consumed lease previews fine before expiry, like settling it.
+    assert!(ctx.registry.try_preview_settlement(&lease_id, &10).is_ok());
+
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &4);
+    assert_eq!(
+        ctx.registry.try_preview_settlement(&lease_id, &4),
+        Err(Ok(Error::LeaseAlreadySettled))
+    );
+}
+
+#[test]
+fn test_preview_early_cancel_matches_lease_cancelled_amounts() {
+    for verified_calls in [0u32, 4, 10] {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let ctx = setup(&env);
+        let service_id = register_default_service(&env, &ctx);
+        let lease_id = ctx
+            .registry
+            .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+        // Previewable before any cancellation is requested: seeing the split
+        // is what the request decision is based on.
+        let preview = ctx
+            .registry
+            .preview_early_cancel(&lease_id, &verified_calls);
+        assert_eq!(preview.lease_id, lease_id);
+        assert_eq!(preview.verified_calls, verified_calls);
+        assert_eq!(preview.payout, RATE * verified_calls as i128);
+        assert_eq!(preview.refund, RATE * (10 - verified_calls) as i128);
+        assert!(!ctx.registry.get_lease(&lease_id).settled);
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+
+        ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+        ctx.registry
+            .approve_early_cancel(&ctx.provider, &lease_id, &verified_calls);
+        assert_single_event(
+            &env,
+            &ctx.registry_id(),
+            &LeaseCancelled {
+                schema_version: EVENT_SCHEMA_VERSION,
+                lease_id,
+                provider: ctx.provider.clone(),
+                consumer: ctx.consumer.clone(),
+                verified_calls,
+                payout: preview.payout,
+                refund: preview.refund,
+            },
+        );
+    }
+}
+
+#[test]
+fn test_preview_early_cancel_reports_the_same_errors_as_approve() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    assert_eq!(
+        ctx.registry.try_preview_early_cancel(&999, &0),
+        Err(Ok(Error::LeaseNotFound))
+    );
+    assert_eq!(
+        ctx.registry.try_preview_early_cancel(&lease_id, &11),
+        Err(Ok(Error::InvalidCalls))
+    );
+
+    ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &lease_id, &4);
+    assert_eq!(
+        ctx.registry.try_preview_early_cancel(&lease_id, &4),
+        Err(Ok(Error::LeaseAlreadySettled))
+    );
+}
+
+#[test]
+fn test_preview_views_never_extend_ttl() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+
+    for view in ["preview_settlement", "preview_early_cancel"] {
+        let lease_id = ctx
+            .registry
+            .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+        let horizon = storage::lease_ttl_extend(&env, &ctx.registry.get_lease(&lease_id));
+        advance_until_bump_is_due(&env, horizon);
+        // Expire the lease so the settlement preview is settleable; the
+        // ledger sequence jump above does not move the timestamp.
+        env.ledger().set_timestamp(4_601);
+
+        match view {
+            "preview_settlement" => {
+                ctx.registry.preview_settlement(&lease_id, &4);
+            }
+            _ => {
+                ctx.registry.preview_early_cancel(&lease_id, &4);
+            }
+        }
+
+        let (bumps, writes, rent) = last_invocation(&env);
+        assert_eq!(bumps, 0, "{view} extended a storage TTL");
+        assert_eq!(writes, 0, "{view} wrote the ledger");
+        assert_eq!(rent, 0, "{view} charged the caller rent");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #211: attestation is bound to the registry contract id
+// ---------------------------------------------------------------------------
+
+/// A signature produced for registry A is rejected by registry B, even when B
+/// uses the same attestor key and the lease id, service id, call count and
+/// `valid_until` all match.
+#[test]
+fn test_attestation_for_one_registry_is_rejected_by_another() {
+    let env = Env::default();
+    let (ctx_a, service_a, lease_a) = attested_lease(&env, &ATTESTOR_A);
+    let (ctx_b, service_b, lease_b) = attested_lease(&env, &ATTESTOR_A);
+    assert_eq!((service_a, lease_a), (service_b, lease_b));
+    assert_ne!(ctx_a.registry_id(), ctx_b.registry_id());
+    let valid_until = env.ledger().timestamp() + 100;
+
+    let for_a = signed_attestation(
+        &env,
+        &ctx_a.registry_id(),
+        &ATTESTOR_A,
+        lease_a,
+        service_a,
+        4,
+        valid_until,
+    );
+    let before = settle_state(&ctx_b, lease_b);
+    assert!(ctx_b
+        .registry
+        .try_settle_lease_attested(&ctx_b.provider, &lease_b, &4, &for_a)
+        .is_err());
+    assert_eq!(settle_state(&ctx_b, lease_b), before);
+
+    // The same attestation is valid on the registry it was signed for.
+    ctx_a
+        .registry
+        .settle_lease_attested(&ctx_a.provider, &lease_a, &4, &for_a);
+    assert_eq!(ctx_a.registry.lease_status(&lease_a), LeaseStatus::Settled);
+}
+
+// ---------------------------------------------------------------------------
+// #210: early cancellation on attested services
+// ---------------------------------------------------------------------------
+
+/// An attested service with a live, requested early cancellation.
+fn attested_cancel_lease<'a>(env: &'a Env, seed: &[u8; 32]) -> (Ctx<'a>, u64, u64) {
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(env);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &attestor_key(env, seed));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+    env.ledger().set_timestamp(1_500);
+    (ctx, service_id, lease_id)
+}
+
+#[test]
+fn test_plain_early_cancel_approval_rejected_on_attested_service() {
+    let env = Env::default();
+    let (ctx, _service_id, lease_id) = attested_cancel_lease(&env, &ATTESTOR_A);
+    let before = settle_state(&ctx, lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel(&ctx.provider, &lease_id, &10),
+        Err(Ok(Error::AttestationRequired))
+    );
+    assert_eq!(settle_state(&ctx, lease_id), before);
+    assert_eq!(ctx.registry.total_locked(), RATE * 10);
+}
+
+#[test]
+fn test_plain_early_cancel_approval_rejected_on_threshold_service() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let seeds = sorted_test_seeds();
+    ctx.registry.set_service_attestors(
+        &ctx.provider,
+        &service_id,
+        &Some(attestor_set_from_seeds(&env, &seeds[..3], 2)),
+    );
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel(&ctx.provider, &lease_id, &3),
+        Err(Ok(Error::AttestationRequired))
+    );
+
+    let valid_until = env.ledger().timestamp() + 100;
+    let mut sigs = Vec::new(&env);
+    for seed in &seeds[..2] {
+        sigs.push_back(sign_usage_for_seed(
+            &env,
+            &ctx.registry_id(),
+            seed,
+            lease_id,
+            service_id,
+            3,
+            valid_until,
+        ));
+    }
+    let attestation = ThresholdUsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 3,
+        valid_until,
+        signatures: sigs,
+    };
+    ctx.registry
+        .approve_early_cancel_threshold(&ctx.provider, &lease_id, &3, &attestation);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 3);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 3);
+    assert_eq!(ctx.registry.total_locked(), 0);
+}
+
+#[test]
+fn test_attested_early_cancel_with_valid_attestation() {
+    let env = Env::default();
+    let (ctx, service_id, lease_id) = attested_cancel_lease(&env, &ATTESTOR_A);
+    let valid_until = env.ledger().timestamp() + 100;
+    let attestation = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        4,
+        valid_until,
+    );
+    ctx.registry
+        .approve_early_cancel_attested(&ctx.provider, &lease_id, &4, &attestation);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 4);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    assert_eq!(ctx.registry.get_lease(&lease_id).used_calls, 4);
+    assert_eq!(ctx.registry.total_locked(), 0);
+}
+
+#[test]
+fn test_attested_early_cancel_rejects_invalid_attestations() {
+    let env = Env::default();
+    let (ctx, service_id, lease_id) = attested_cancel_lease(&env, &ATTESTOR_A);
+    let valid_until = env.ledger().timestamp() + 100;
+    let before = settle_state(&ctx, lease_id);
+
+    // Signed by the wrong key.
+    let wrong_key = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_B,
+        lease_id,
+        service_id,
+        4,
+        valid_until,
+    );
+    assert!(ctx
+        .registry
+        .try_approve_early_cancel_attested(&ctx.provider, &lease_id, &4, &wrong_key)
+        .is_err());
+
+    // Valid signature but for a different call count than claimed.
+    let other_calls = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        2,
+        valid_until,
+    );
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel_attested(&ctx.provider, &lease_id, &4, &other_calls),
+        Err(Ok(Error::AttestationMismatch))
+    );
+
+    // Stale.
+    let stale = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        4,
+        env.ledger().timestamp() - 1,
+    );
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel_attested(&ctx.provider, &lease_id, &4, &stale),
+        Err(Ok(Error::AttestationStale))
+    );
+    assert_eq!(settle_state(&ctx, lease_id), before);
+}
+
+#[test]
+fn test_attested_early_cancel_on_unattested_service_is_rejected() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+    let attestation = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        4,
+        env.ledger().timestamp() + 100,
+    );
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel_attested(&ctx.provider, &lease_id, &4, &attestation),
+        Err(Ok(Error::AttestorNotConfigured))
+    );
+    // The plain path is unchanged for a service with no attestor.
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &lease_id, &4);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+}
+
+// ---------------------------------------------------------------------------
+// #213 / #215: escrow total and cap
+// ---------------------------------------------------------------------------
+
+/// Sum of `locked_balance` over leases `1..=count`.
+fn sum_live_locked(ctx: &Ctx) -> i128 {
+    let mut sum = 0i128;
+    for id in 1..=ctx.registry.lease_count() {
+        sum += ctx.registry.locked_balance(&id);
+    }
+    sum
+}
+
+#[test]
+fn test_total_locked_tracks_every_money_path() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    assert_eq!(ctx.registry.total_locked(), 0);
+    assert_eq!(ctx.registry.get_escrow_cap(), (None, 0));
+
+    // Five leases: early-cancelled, finalized, challenge upheld, challenge
+    // rejected, revoked.
+    let cancel = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let finalize = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &4, &3_600);
+    let upheld = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &5, &3_600);
+    let rejected = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &6, &3_600);
+    let revoke = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &7, &3_600);
+    assert_eq!(ctx.registry.total_locked(), RATE * 32);
+    assert_eq!(ctx.registry.total_locked(), sum_live_locked(&ctx));
+    assert_eq!(
+        ctx.registry.total_locked(),
+        ctx.token.balance(&ctx.registry_id())
+    );
+
+    ctx.registry.request_early_cancel(&ctx.consumer, &cancel);
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &cancel, &3);
+    assert_eq!(ctx.registry.total_locked(), RATE * 22);
+    assert_eq!(ctx.registry.total_locked(), sum_live_locked(&ctx));
+
+    // Settlement proposals leave funds in escrow.
+    ctx.registry.settle_lease(&ctx.provider, &finalize, &4);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    ctx.registry.settle_lease(&ctx.provider, &upheld, &2);
+    ctx.registry.settle_lease(&ctx.provider, &rejected, &3);
+    assert_eq!(ctx.registry.total_locked(), RATE * 22);
+    assert_eq!(ctx.registry.total_locked(), sum_live_locked(&ctx));
+
+    let evidence = BytesN::from_array(&env, &[9u8; 32]);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &upheld, &evidence);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &rejected, &evidence);
+    ctx.registry.resolve_challenge(&ctx.admin, &upheld, &true);
+    assert_eq!(ctx.registry.total_locked(), RATE * 17);
+    ctx.registry
+        .resolve_challenge(&ctx.admin, &rejected, &false);
+    assert_eq!(ctx.registry.total_locked(), RATE * 11);
+
+    env.ledger()
+        .set_timestamp(1_000 + 3_600 + CHALLENGE_WINDOW_SECS + crate::SETTLE_GRACE_PERIOD_SECS);
+    ctx.registry.finalize_settlement(&finalize);
+    assert_eq!(ctx.registry.total_locked(), RATE * 7);
+    assert_eq!(ctx.registry.total_locked(), sum_live_locked(&ctx));
+
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &revoke);
+    assert_eq!(ctx.registry.total_locked(), 0);
+    assert_eq!(sum_live_locked(&ctx), 0);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+#[test]
+fn test_total_locked_counts_protocol_fee_on_finalize() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .set_protocol_fee(&ctx.admin, &1_000, &Some(recipient));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
+    env.ledger().set_timestamp(1_000 + CHALLENGE_WINDOW_SECS);
+    ctx.registry.finalize_settlement(&lease_id);
+    assert_eq!(ctx.registry.total_locked(), 0);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+#[test]
+fn test_escrow_cap_blocks_leases_before_any_transfer() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+
+    ctx.registry.set_escrow_cap(&ctx.admin, &Some(RATE * 10));
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &EscrowCapSet {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin: ctx.admin.clone(),
+            cap: Some(RATE * 10),
+        },
+    );
+    assert_eq!(ctx.registry.get_escrow_cap(), (Some(RATE * 10), 0));
+
+    let first = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &6, &3_600);
+    let count = ctx.registry.lease_count();
+    let consumer_before = ctx.token.balance(&ctx.consumer);
+    assert_eq!(
+        ctx.registry
+            .try_create_lease(&ctx.consumer, &service_id, &5, &3_600),
+        Err(Ok(Error::EscrowCapExceeded))
+    );
+    let beneficiary = Address::generate(&env);
+    assert_eq!(
+        ctx.registry
+            .try_create_lease_for(&ctx.consumer, &beneficiary, &service_id, &5, &3_600),
+        Err(Ok(Error::EscrowCapExceeded))
+    );
+    assert_eq!(ctx.registry.lease_count(), count);
+    assert_eq!(ctx.token.balance(&ctx.consumer), consumer_before);
+
+    // Exactly at the cap is allowed.
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &4, &3_600);
+    assert_eq!(ctx.registry.get_escrow_cap(), (Some(RATE * 10), RATE * 10));
+
+    // Released escrow frees room under the cap.
+    ctx.registry.request_early_cancel(&ctx.consumer, &first);
+    ctx.registry.approve_early_cancel(&ctx.provider, &first, &0);
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &6, &3_600);
+
+    // Clearing the cap lifts the limit.
+    ctx.registry.set_escrow_cap(&ctx.admin, &None);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &EscrowCapSet {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin: ctx.admin.clone(),
+            cap: None,
+        },
+    );
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &50, &3_600);
+    assert_eq!(ctx.registry.get_escrow_cap(), (None, RATE * 60));
+}
+
+#[test]
+fn test_escrow_cap_validation_and_admin_only() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    assert_eq!(
+        ctx.registry
+            .try_set_escrow_cap(&ctx.provider, &Some(RATE * 100)),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry.try_set_escrow_cap(&ctx.admin, &Some(0)),
+        Err(Ok(Error::InvalidEscrowCap))
+    );
+    assert_eq!(
+        ctx.registry.try_set_escrow_cap(&ctx.admin, &Some(-1)),
+        Err(Ok(Error::InvalidEscrowCap))
+    );
+    // The cap cannot be lowered below what is already locked.
+    assert_eq!(
+        ctx.registry
+            .try_set_escrow_cap(&ctx.admin, &Some(RATE * 10 - 1)),
+        Err(Ok(Error::InvalidEscrowCap))
+    );
+    ctx.registry.set_escrow_cap(&ctx.admin, &Some(RATE * 10));
+    assert_eq!(ctx.registry.get_escrow_cap(), (Some(RATE * 10), RATE * 10));
 }

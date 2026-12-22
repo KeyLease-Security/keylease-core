@@ -50,6 +50,9 @@ pub enum DataKey {
     /// Last ledger sequence on which the matching `Allowance` applies; `0`
     /// means it never expires.
     AllowanceExpiry(Address, Address),
+    /// Transfer fee in basis points, deducted from the amount the recipient is
+    /// credited (instance storage). Test-only: models a fee-on-transfer token.
+    TransferFeeBps,
 }
 
 /// Error codes returned by the mock token.
@@ -73,6 +76,8 @@ pub enum TokenError {
     ///
     /// Codes are append-only: a caller maps the number, never the name.
     Overflow = 7,
+    /// The configured transfer fee exceeds 10,000 basis points.
+    InvalidFee = 8,
 }
 
 /// The mock SEP-41 token contract. Test and sandbox use only.
@@ -81,22 +86,32 @@ pub struct MockToken;
 
 #[contractimpl]
 impl MockToken {
-    /// Initialize the token and appoint `admin` as the sole minter.
+    /// Initialize the token with the default 7 decimals and appoint `admin` as
+    /// the sole minter.
     pub fn init(env: Env, admin: Address) -> Result<(), TokenError> {
+        let name = String::from_str(&env, "KeyLease Mock Token");
+        let symbol = String::from_str(&env, "KLMOCK");
+        Self::init_with_metadata(env, admin, 7, name, symbol)
+    }
+
+    /// Initialize the token with custom `decimals`, `name` and `symbol`, and
+    /// appoint `admin` as the sole minter.
+    pub fn init_with_metadata(
+        env: Env,
+        admin: Address,
+        decimals: u32,
+        name: String,
+        symbol: String,
+    ) -> Result<(), TokenError> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(TokenError::AlreadyInitialized);
         }
         admin.require_auth();
 
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage().instance().set(&DataKey::Decimals, &7u32);
-        env.storage().instance().set(
-            &DataKey::Name,
-            &String::from_str(&env, "KeyLease Mock Token"),
-        );
-        env.storage()
-            .instance()
-            .set(&DataKey::Symbol, &String::from_str(&env, "KLMOCK"));
+        env.storage().instance().set(&DataKey::Decimals, &decimals);
+        env.storage().instance().set(&DataKey::Name, &name);
+        env.storage().instance().set(&DataKey::Symbol, &symbol);
         Ok(())
     }
 
@@ -120,6 +135,24 @@ impl MockToken {
     pub fn transfer(env: Env, from: Address, to: Address, amount: i128) -> Result<(), TokenError> {
         from.require_auth();
         move_balance(&env, &from, &to, amount)
+    }
+
+    /// Configure a transfer fee, deducted from the recipient amount. Admin only.
+    ///
+    /// This exists to model incompatible fee-on-transfer tokens in registry
+    /// tests; production deployments must not use this mock token.
+    pub fn set_transfer_fee_bps(env: Env, admin: Address, fee_bps: u32) -> Result<(), TokenError> {
+        admin.require_auth();
+        if read_admin(&env)? != admin {
+            return Err(TokenError::Unauthorized);
+        }
+        if fee_bps > 10_000 {
+            return Err(TokenError::InvalidFee);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::TransferFeeBps, &fee_bps);
+        Ok(())
     }
 
     /// Transfer `amount` from `from` to `to` using `spender`'s allowance.
@@ -194,7 +227,7 @@ impl MockToken {
         read_balance(&env, &id)
     }
 
-    /// Number of decimals (always 7).
+    /// Number of decimals reported by this token (defaults to 7).
     pub fn decimals(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -257,13 +290,22 @@ fn move_balance(env: &Env, from: &Address, to: &Address, amount: i128) -> Result
 
     let from_key = DataKey::Balance(from.clone());
     let to_key = DataKey::Balance(to.clone());
+    let fee_bps: u32 = env
+        .storage()
+        .instance()
+        .get(&DataKey::TransferFeeBps)
+        .unwrap_or(0);
+    let fee = transfer_fee(amount, fee_bps)?;
+    let received = amount.checked_sub(fee).ok_or(TokenError::Overflow)?;
 
     // The credit is the side that can overflow: the check above guarantees
     // `from_balance >= amount`, so the debit cannot underflow, while a recipient
     // already holding `i128::MAX` would overflow a plain addition. Computing it
-    // first also means a rejected transfer writes no debit.
+    // first also means a rejected transfer writes no debit. The recipient is
+    // credited `received`, not `amount`, so a configured fee models a
+    // fee-on-transfer token.
     let to_balance = read_balance(env, to)
-        .checked_add(amount)
+        .checked_add(received)
         .ok_or(TokenError::Overflow)?;
 
     env.storage()
@@ -278,6 +320,20 @@ fn move_balance(env: &Env, from: &Address, to: &Address, amount: i128) -> Result
         .persistent()
         .extend_ttl(&to_key, TTL_THRESHOLD, TTL_EXTEND);
     Ok(())
+}
+
+fn transfer_fee(amount: i128, fee_bps: u32) -> Result<i128, TokenError> {
+    let denominator = 10_000i128;
+    let fee_bps = fee_bps as i128;
+    let whole = (amount / denominator)
+        .checked_mul(fee_bps)
+        .ok_or(TokenError::Overflow)?;
+    let fractional = (amount % denominator)
+        .checked_mul(fee_bps)
+        .ok_or(TokenError::Overflow)?
+        .checked_div(denominator)
+        .ok_or(TokenError::Overflow)?;
+    whole.checked_add(fractional).ok_or(TokenError::Overflow)
 }
 
 fn read_allowance(env: &Env, from: &Address, spender: &Address) -> i128 {
@@ -394,5 +450,33 @@ mod tests {
         assert_eq!(TokenError::NotInitialized as u32, 5);
         assert_eq!(TokenError::Unauthorized as u32, 6);
         assert_eq!(TokenError::Overflow as u32, 7);
+    }
+
+    #[test]
+    fn init_with_metadata_configures_custom_decimals_and_prevents_reinit() {
+        use soroban_sdk::String;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+
+        for (decimals, label, sym) in [
+            (6u32, "Mock USDC", "MUSDC"),
+            (18u32, "Mock Wrapped ETH", "MWETH"),
+        ] {
+            let token_id = env.register(MockToken, ());
+            let token = MockTokenClient::new(&env, &token_id);
+            let name = String::from_str(&env, label);
+            let symbol = String::from_str(&env, sym);
+
+            token.init_with_metadata(&admin, &decimals, &name, &symbol);
+            assert_eq!(token.decimals(), decimals);
+            assert_eq!(token.name(), name);
+            assert_eq!(token.symbol(), symbol);
+            assert_eq!(
+                token.try_init_with_metadata(&admin, &7, &name, &symbol),
+                Err(Ok(TokenError::AlreadyInitialized))
+            );
+        }
     }
 }

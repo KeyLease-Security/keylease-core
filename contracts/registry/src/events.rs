@@ -8,7 +8,9 @@
 //! Example topics for a settlement:
 //!
 //! ```text
-//! ("lease_settled", lease_id)  ->  { schema_version, provider, verified_calls, payout, refund }
+//! ("lease_settled", lease_id)  ->  {
+//!     schema_version, provider, verified_calls, payout, protocol_fee, refund
+//! }
 //! ```
 //!
 //! Events never carry secret material: `endpoint_hash` is already a commitment.
@@ -46,11 +48,13 @@
 
 use soroban_sdk::{contractevent, Address, BytesN};
 
+use crate::types::AttestorSet;
+
 /// Payload schema version stamped into every event this contract publishes.
 ///
 /// One name for tests, indexers and the contract metadata to agree on, so a
 /// future revision changes one line.
-pub const EVENT_SCHEMA_VERSION: u32 = 1;
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
 /// Emitted once, when the registry is initialized.
 #[contractevent]
@@ -72,6 +76,32 @@ pub struct EscrowTokenSet {
     pub admin: Address,
     /// SEP-41 token contract (SAC or custom) used for deposits and payouts.
     pub token: Address,
+}
+
+/// Emitted when the admin updates the protocol fee configuration.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolFeeSet {
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Admin that authorized the change.
+    pub admin: Address,
+    /// Fee in basis points (10,000 basis points = 100%).
+    pub fee_bps: u32,
+    /// Recipient of non-zero settlement fees, if configured.
+    pub fee_recipient: Option<Address>,
+}
+
+/// Emitted when the admin sets or clears the cap on total escrowed value.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowCapSet {
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Admin that authorized the change.
+    pub admin: Address,
+    /// New cap in the token's smallest unit, or `None` when cleared.
+    pub cap: Option<i128>,
 }
 
 /// Emitted when a provider publishes a leasable service.
@@ -104,6 +134,19 @@ pub struct ServiceStatusChanged {
     pub provider: Address,
     /// New status: `true` accepts new leases, `false` only lets existing ones settle.
     pub is_active: bool,
+}
+
+/// Emitted when a provider permanently retires a service.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceRetired {
+    /// Service that was retired.
+    #[topic]
+    pub service_id: u64,
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Provider that owns the service.
+    pub provider: Address,
 }
 
 /// Emitted when a provider updates the rate_per_call and/or endpoint_hash of a service.
@@ -144,6 +187,39 @@ pub struct ServiceAttestorSet {
     pub attestor: Option<BytesN<32>>,
 }
 
+/// Emitted when a provider configures, rotates, or clears an M-of-N threshold
+/// attestor set for a service.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceAttestorsSet {
+    /// Service whose threshold attestation policy changed.
+    #[topic]
+    pub service_id: u64,
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Provider that owns the service.
+    pub provider: Address,
+    /// The M-of-N threshold attestor set now active, or `None` when cleared.
+    pub config: Option<AttestorSet>,
+}
+
+/// Emitted when a provider sets or clears per-service lease limits.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceLimitsSet {
+    /// Service whose lease limits changed.
+    #[topic]
+    pub service_id: u64,
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Provider that owns the service.
+    pub provider: Address,
+    /// Maximum requested_calls allowed per lease (0 means unset).
+    pub max_calls: u32,
+    /// Maximum duration_secs allowed per lease (0 means unset).
+    pub max_duration_secs: u64,
+}
+
 /// Emitted when a consumer escrows a deposit and a lease is minted.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -170,6 +246,9 @@ pub struct LeaseCreated {
     /// ledger. Later changes to the service rate do not affect this value or
     /// the lease's settlement math.
     pub rate_per_call: i128,
+    /// Consumer-chosen reference hash stored on the lease; all zeroes when
+    /// no reference was supplied. Added in event schema version 2.
+    pub reference_hash: BytesN<32>,
 }
 
 /// Emitted when a provider proposes a settlement and the consumer challenge
@@ -336,6 +415,60 @@ pub struct LeaseTransferred {
     pub to: Address,
 }
 
+/// Emitted when the current consumer proposes a two-step lease transfer.
+///
+/// Ownership does not move yet: the lease stays with `from` until `to` calls
+/// `accept_lease_transfer` before `expires_at`. A later proposal for the same
+/// lease supersedes this one, and settlement, revocation, cancellation or a
+/// direct transfer clears it.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseTransferProposed {
+    /// Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Lease that would change hands.
+    #[topic]
+    pub lease_id: u64,
+    /// Current consumer that authorized the proposal and remains owner until
+    /// acceptance.
+    pub from: Address,
+    /// Proposed recipient that must accept before `expires_at`.
+    pub to: Address,
+    /// Ledger timestamp from which the proposal can no longer be accepted.
+    pub expires_at: u64,
+}
+
+/// Emitted when the current consumer cancels a pending lease transfer.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseTransferCanceled {
+    /// Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Lease whose proposal was withdrawn.
+    #[topic]
+    pub lease_id: u64,
+    /// Current consumer that authorized the cancellation.
+    pub from: Address,
+    /// Proposed recipient whose offer was withdrawn.
+    pub to: Address,
+}
+
+/// Emitted when the proposed recipient accepts a lease transfer and ownership
+/// moves to them.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseTransferAccepted {
+    /// Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Lease that changed hands.
+    #[topic]
+    pub lease_id: u64,
+    /// Previous consumer that proposed the transfer.
+    pub from: Address,
+    /// New consumer and owner of the refund path.
+    pub to: Address,
+}
+
 /// Emitted when a settlement is finalized and funds leave escrow.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -349,8 +482,10 @@ pub struct LeaseSettled {
     pub provider: Address,
     /// Calls the provider reported as consumed.
     pub verified_calls: u32,
-    /// Amount paid to the provider.
+    /// Net amount paid to the provider after the protocol fee.
     pub payout: i128,
+    /// Protocol fee withheld from the gross amount earned.
+    pub protocol_fee: i128,
     /// Amount refunded to the consumer.
     pub refund: i128,
 }
@@ -488,4 +623,19 @@ pub struct EmergencyUnpaused {
     pub schema_version: u32,
     /// Admin that authorized the unpause.
     pub admin: Address,
+}
+
+/// The consumer changed who may present the lease for service.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UsageDelegateChanged {
+    /// Event payload version.
+    pub schema_version: u32,
+    /// Lease whose access changed.
+    #[topic]
+    pub lease_id: u64,
+    /// Owner authorizing the change.
+    pub consumer: Address,
+    /// New presenter, or None when revoked.
+    pub delegate: Option<Address>,
 }

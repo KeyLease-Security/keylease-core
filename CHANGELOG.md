@@ -8,12 +8,53 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
 
 ## [Unreleased]
 
+### Security
+
+- Usage attestations now bind the registry contract id: the message domain is
+  `keylease/usage-attestation/v2` and `ATTESTATION_MESSAGE_LEN` is 89. A
+  signature for one deployment is rejected by another that shares the attestor
+  key. `v1` signatures are no longer accepted (#211).
+- `approve_early_cancel` returns `AttestationRequired` on attested services;
+  use the new `approve_early_cancel_attested` or `approve_early_cancel_threshold`
+  (#210).
+
 ### Added
+
+- `total_locked` view and an on-chain escrow counter kept in step with every
+  money path (#215).
+- Admin-only `set_escrow_cap` / `get_escrow_cap` with the `escrow_cap_set`
+  event and the `EscrowCapExceeded` (65) and `InvalidEscrowCap` (66) errors
+  (#213).
+
+- Permanent provider-only service retirement with a view and event. Retired
+  services cannot be reactivated, reconfigured or used for new leases, while
+  leases created before retirement keep their existing lifecycle paths.
+- Bounded `leases_for_consumer` pages, ordered by lease id and backed by an
+  additive consumer index that follows transfers without changing lease layout.
+
+- Bounded batch `finalize_settlements` entry point (up to 5 leases,
+  permissionless, all-or-nothing validation before any transfer, duplicate
+  ids rejected), so a keeper releases settled escrow in one transaction.
+
+- Optional 32-byte `reference_hash` on leases via
+  `create_lease_with_reference` / `create_lease_for_with_reference`, stored on
+  the lease, returned by `get_lease`, and emitted in `lease_created` (event
+  schema version 2). Existing entry points are unchanged and report the
+  all-zero absent value; leases stored before the field decode with it.
+
+- Revocable usage delegates, atomic refunds for up to 12 expired leases,
+  and bounded views of active services and challenged settlements.
 
 - Time-locked Wasm upgrades: `propose_upgrade`, `execute_upgrade` and
   `cancel_upgrade`, with a 24-hour on-ledger delay and a `get_pending_upgrade`
   view. The `upgrade_proposed` and `contract_upgraded` events report the Wasm
   hash and execution ledger timestamp.
+- Two-step admin transfer, emergency pause controls, capped protocol fees,
+  provider service indexing, bounded service and lease pages, transferable
+  leases, optional signed usage attestations, and consumer settlement challenges.
+- Storage schema versioning and an admin-authorized `migrate` entry point. A
+  v0.2.x registry uses legacy schema `0`; migration to schema `1` writes the
+  version stamp without rewriting service or lease records.
 - Property test for the lease TTL policy over arbitrary expiry and ledger
   timestamps, asserting monotonicity, grace-window coverage and the documented
   maximum.
@@ -35,6 +76,8 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
   propose/execute/cancel flow. Existing deployments must use the new flow after
   adopting this release.
 - `contract_upgraded` now includes `execute_after` in its event payload.
+- The complete v0.3.0 behavior and upgrade compatibility notes are in
+  [`docs/releases/v0.3.0.md`](./docs/releases/v0.3.0.md).
 
 ## [0.2.1] - 2026-10-25
 

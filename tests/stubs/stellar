@@ -21,8 +21,51 @@ case "${1:-} ${2:-}" in
   'contract upload')
     printf '%064d\n' 0
     ;;
+  'contract info')
+    if [ "${3:-}" = 'hash' ]; then
+      if [ "${STUB_FAIL_INFO_HASH:-0}" = '1' ]; then
+        printf '%s\n' 'error: failed to fetch contract Wasm hash' >&2
+        exit 1
+      fi
+      printf '%s\n' "${STUB_WASM_HASH:-$(printf '%064d' 0)}"
+    fi
+    ;;
   'contract invoke')
-    printf '%s\n' '1'
+    if [ -n "${STUB_STELLAR_EXIT:-}" ] && [ "${STUB_STELLAR_EXIT}" -ne 0 ]; then
+      exit "${STUB_STELLAR_EXIT}"
+    fi
+    method=""
+    found_sep=0
+    for arg in "$@"; do
+      if [ "$found_sep" -eq 1 ]; then
+        method="$arg"
+        break
+      fi
+      if [ "$arg" = "--" ]; then
+        found_sep=1
+      fi
+    done
+    if [ -n "${STUB_INVOKE_OUTPUT:-}" ]; then
+      printf '%s\n' "$STUB_INVOKE_OUTPUT"
+    else
+      case "$method" in
+        quote_lease)
+          printf '%s\n' "${STUB_QUOTE_OUTPUT:-{\"locked_deposit\":\"500000000\",\"expires_at\":1700003600}}"
+          ;;
+        remaining_calls)
+          printf '%s\n' "${STUB_REMAINING_CALLS_OUTPUT:-420}"
+          ;;
+        lease_status)
+          printf '%s\n' "${STUB_LEASE_STATUS_OUTPUT:-0}"
+          ;;
+        service_stats)
+          printf '%s\n' "${STUB_SERVICE_STATS_OUTPUT:-{\"settled_leases\":2,\"settled_calls\":800,\"total_payout\":\"800000000\"}}"
+          ;;
+        *)
+          printf '%s\n' '1'
+          ;;
+      esac
+    fi
     ;;
 esac
 

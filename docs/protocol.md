@@ -4,6 +4,10 @@
 
 | Actor | Address | Can do |
 | --- | --- | --- |
+| **Admin** | one Stellar account | `init` once, `set_token`, `upgrade`. Cannot move escrowed funds. |
+| **Provider** | per service (account or contract address) | Register/pause services, configure receipt keys, settle leases it owns, claim payouts. |
+| **Consumer** | per lease (account or contract address) | Create and top up leases, revoke expired unsettled leases, claim refunds. |
+| **Admin** | one Stellar account | `init` once, `set_token`, `propose_upgrade`/`execute_upgrade`/`cancel_upgrade` (24h delay). Cannot move escrowed funds. |
 | **Admin** | one Stellar account | `init` once, `set_token`, `propose_upgrade`/`execute_upgrade`/`cancel_upgrade` (24h delay), `propose_admin` / `cancel_admin_transfer`. Cannot move escrowed funds. |
 | **Provider** | per service (account or contract address) | Register/pause services, settle leases it owns. |
 | **Consumer** | per lease (account or contract address) | Create leases, revoke expired unsettled leases. |
@@ -51,6 +55,7 @@ pub struct Lease {
     pub expires_at: u64,       // created_at + duration_secs
     pub locked_deposit: i128,  // rate_per_call * allocated_calls
     pub settled: bool,
+    pub reference_hash: BytesN<32>, // consumer tag; all-zero = none
 }
 ```
 
@@ -150,11 +155,26 @@ The second clause is the "consumer got what it paid for" fast path: if every
 allocated call was consumed, the provider should not have to wait for expiry to
 be paid.
 
-Settlement itself does not pay out. It writes a `Settlement` entry with
+### Two-phase settlement
+
+Settlement itself does not pay out. `settle_lease` derives the rate from the
+lease's own `locked_deposit / allocated_calls`, so a later `update_service`
+never reprices an existing lease. It writes a `Settlement` entry with
 `state = Pending` and `challengeable_until = now + CHALLENGE_WINDOW_SECS`
 (24 hours). During that window the consumer may challenge the reported call
 count with an evidence commitment; otherwise anyone can call
-`finalize_settlement` once the window closes.
+`finalize_settlement` once the window closes to release the provider payout, the
+protocol fee and the consumer refund.
+
+### Optional signed usage attestations
+
+By default the provider is trusted to report `verified_calls`. A provider can
+opt a service into a stronger mode with `set_service_attestor`: settlement must
+then be submitted through `settle_lease_attested` with an ed25519 signature over
+`usage_attestation_message`, which binds the registry contract id, lease id,
+service id and reported call count. Early cancellations on such a service must
+use `approve_early_cancel_attested` (or `approve_early_cancel_threshold`); the
+plain `approve_early_cancel` returns `AttestationRequired`. Clearing the attestor (`None`) restores the default unsigned mode.
 
 ### The consumer challenge window
 
@@ -177,20 +197,104 @@ The lease is marked settled at proposal time, so the consumer cannot revoke whil
 a proposal is pending. The challenge window, not the revoke path, is the
 consumer's remedy from that point.
 
+### Challenged settlement with a protocol fee (worked example)
+
+The numbers below reuse the worked example in
+[Worked economics](#worked-economics): a 500-call lease at
+`rate_per_call = 1_000_000` (0.1 XLM per call) locks `500_000_000` stroops
+(50 XLM). The admin has configured a protocol fee of `1_000` bps (10%) with a
+recipient `R`, and the provider reports `320` verified calls after one hour.
+
+**Proposal (`settle_lease`)** — no funds move; the split is recorded as
+`Settlement.state = Pending` with `challengeable_until = now + 86_400`:
+
+| Field | Value (stroops) | Value (XLM) |
+| --- | --- | --- |
+| `locked_deposit` | 500_000_000 | 50.0 |
+| `payout` (provider gross) | 320_000_000 | 32.0 |
+| `protocol_fee` | 32_000_000 | 3.2 |
+| provider net | 288_000_000 | 28.8 |
+| `refund` (consumer) | 180_000_000 | 18.0 |
+
+`payout + refund == locked_deposit` (320_000_000 + 180_000_000 = 500_000_000).
+The fee is withheld from the provider's side only; it is never charged on the
+unused consumer refund.
+
+**Outcome 1 — no challenge, window closes, then `finalize_settlement`** (anyone
+may call it once `now >= challengeable_until`):
+
+| Recipient | Amount (stroops) | Amount (XLM) |
+| --- | --- | --- |
+| provider | 288_000_000 | 28.8 |
+| fee recipient `R` | 32_000_000 | 3.2 |
+| consumer | 180_000_000 | 18.0 |
+| total | 500_000_000 | 50.0 |
+
+**Outcome 2 — consumer challenges and the admin upholds it**
+(`challenge_settlement`, then `resolve_challenge(admin, lease_id, upheld = true)`):
+the entire deposit returns to the consumer, including the withheld fee. The
+provider and the fee recipient receive nothing:
+
+| Recipient | Amount (stroops) | Amount (XLM) |
+| --- | --- | --- |
+| provider | 0 | 0.0 |
+| fee recipient `R` | 0 | 0.0 |
+| consumer | 500_000_000 | 50.0 |
+| total | 500_000_000 | 50.0 |
+
+**Outcome 3 — consumer challenges and the admin rejects it**
+(`resolve_challenge(admin, lease_id, upheld = false)`): the original proposal is
+released unchanged:
+
+| Recipient | Amount (stroops) | Amount (XLM) |
+| --- | --- | --- |
+| provider | 288_000_000 | 28.8 |
+| fee recipient `R` | 32_000_000 | 3.2 |
+| consumer | 180_000_000 | 18.0 |
+| total | 500_000_000 | 50.0 |
+
+The consumer may also `cancel_challenge` before resolution, which returns the
+settlement to `Pending` with the original `challengeable_until` unchanged; the
+payout stays locked either way until the window closes or the admin resolves.
+
+Entry points involved: `settle_lease`, `challenge_settlement`,
+`cancel_challenge`, `resolve_challenge`, `finalize_settlement`. Relevant errors:
+`LeaseAlreadySettled` (7), `LeaseNotSettleable` (8), `ChallengeWindowClosed`
+(30), `SettlementChallenged` (31), `NoActiveChallenge` (32),
+`ChallengeWindowStillOpen` (33), `InvalidEvidence` (34),
+`SettlementFinalized` (29). The fee is read and locked when the settlement is
+proposed, so changing `set_protocol_fee` later cannot alter a settlement already
+inside its challenge window.
+
 ### Transferring a lease
 
-The current consumer may hand a lease to another address with
-`transfer_lease(consumer, lease_id, new_consumer)`. The transfer is an assignment
-— the recipient does not accept — and it moves both the access right and the
-refund path, because every path reads the single `Lease.consumer` field.
+The current consumer may hand a lease to another address in two steps:
+
+1. `propose_lease_transfer(consumer, lease_id, new_consumer)` records the
+   recipient and an expiry seven days ahead. The lease stays owned and usable
+   by the current consumer, and a new proposal replaces the old one.
+2. The named `new_consumer` calls `accept_lease_transfer(new_consumer, lease_id)`
+   before the expiry. Only the named recipient can accept; the current consumer
+   may instead call `cancel_lease_transfer(consumer, lease_id)` at any time.
+
+Acceptance moves both the access right and the refund path, because every path
+reads the single `Lease.consumer` field. Propose, cancel and accept emit
+`lease_transfer_proposed`, `lease_transfer_canceled` and
+`lease_transfer_accepted`. A wrong accepter fails with `Unauthorized`; an
+expired proposal fails with `LeaseTransferExpired`; a replayed acceptance fails
+with `NoPendingLeaseTransfer`. Settlement or early-cancellation approval clears
+the proposal, and revocation leaves it inert (`LeaseNotTransferable`).
+
+The direct `transfer_lease(consumer, lease_id, new_consumer)` entry point remains
+as an immediate alternative for a verified recipient. It does not require the
+recipient's acceptance, emits `lease_transferred { lease_id, from, to }`, and
+clears any pending proposal.
 
 - Only an unsettled, unrevoked lease can be transferred (`LeaseNotTransferable`).
 - Self-transfers are rejected (`InvalidConsumer`).
 - An expired but unsettled lease may be transferred: access has lapsed, but the
   refund claim still belongs to the consumer and can change hands until the
   provider settles or the consumer revokes.
-- A transfer emits `lease_transferred { lease_id, from, to }`, which indexers use
-  to keep an ownership projection current.
 - Providers must treat `lease.consumer` as mutable: a stale cache can keep
   admitting the previous owner, so re-read on an ownership mismatch.
 
@@ -317,10 +421,19 @@ spans a contract upgrade stays decodable (see
 
 | Event | Topics | Data |
 | --- | --- | --- |
+| `registry_initialized` | — | `admin` |
+| `escrow_token_set` | — | `admin`, `token` |
+| `service_registered` | `service_id` | `provider`, `rate_per_call`, `endpoint_hash` |
+| `service_status_changed` | `service_id` | `provider`, `is_active` |
+| `lease_created` | `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
+| `lease_settled` | `lease_id` | `provider`, `verified_calls`, `payout`, `refund` |
+| `lease_revoked` | `lease_id` | `consumer`, `refund` |
+| `contract_upgraded` | — | `admin`, `new_wasm_hash` |
 | `registry_initialized` | — | `schema_version`, `admin` |
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
+| `service_rate_updated` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
 | `lease_transferred` | `lease_id` | `schema_version`, `from`, `to` |
 | `lease_settlement_proposed` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
@@ -367,18 +480,38 @@ required_deposit = rate_per_call × requested_calls
 The registry transfers `500_000_000` from the consumer into escrow and sets
 `expires_at = now + 3600`.
 
+The admin-configured protocol fee defaults to zero. If configured, it is
+calculated only on the amount earned for verified calls, not on the unused
+consumer refund. It is floored down to whole base units at a maximum of 1,000
+bps (10%). The fee rate and recipient are read and locked when `settle_lease`
+proposes the split, so a later configuration change cannot alter a settlement
+already inside its challenge window. For 320 calls at a 1,000-bps fee:
+
+```text
+gross earned = 320_000_000
+fee          =  32_000_000
+provider     = 288_000_000
+refund       = 180_000_000
+```
+
 **2a. `settle_lease` after 1 hour with 320 calls consumed**
 
 ```text
 payout = 1_000_000 × 320 = 320_000_000   (32 XLM to the provider)
 refund = 500_000_000 − 320_000_000
-       = 180_000_000                     (18 XLM back to the consumer)
+       = 180_000_000                     (credit the consumer)
+gross earned = 1_000_000 × 320 = 320_000_000
+payout       = 320_000_000 − 32_000_000 = 288_000_000   (28.8 XLM to the provider)
+fee          =                          32_000_000     (3.2 XLM to the fee recipient)
+refund       = 500_000_000 − 320_000_000 = 180_000_000  (18 XLM back to the consumer)
 ```
 
+The provider calls `claim` for 32 XLM and the consumer calls `claim` for 18 XLM.
 Those amounts stay in escrow for the 24-hour challenge window. If the consumer
-does not dispute them, `finalize_settlement` releases 32 XLM to the provider and
-18 XLM to the consumer. If the admin upholds a challenge, the provider receives
-0 and the consumer receives the full 50 XLM.
+does not dispute them, `finalize_settlement` releases 28.8 XLM to the provider,
+3.2 XLM to the fee recipient and 18 XLM to the consumer. If the admin upholds a
+challenge, the provider and fee recipient receive 0 and the consumer receives the
+full 50 XLM, including the withheld fee.
 
 **2b. Provider goes dark; consumer calls `revoke_expired_lease` after 24h**
 
@@ -464,38 +597,53 @@ provider — before quoting a per-call price.
 
 These must hold for every reachable state. They are asserted in tests.
 
-1. **Conservation.** For every settlement, `payout + refund == locked_deposit`.
+1. **Conservation.** For every lease, `payout + refund == locked_deposit`, and
+   every credited stroop is withdrawable exactly once by its beneficiary.
 2. **Single release.** A settled lease can never be settled or revoked again
-   (`LeaseAlreadySettled`), and a finalized settlement is persisted before any
-   token call.
+   (`LeaseAlreadySettled`), and `settled` is persisted before any claim is
+   credited or token called.
 3. **Bounded claim.** A provider can never receive more than
    `allocated_calls × rate_per_call`, and only for a service it owns.
-4. **Locked while disputed.** No payout leaves escrow while a challenge is
+4. **Guaranteed exit.** Every lease has a consumer path to a full refund.
+5. **Checked math.** Deposit, top-up, payout and timestamp arithmetic abort on
+   overflow rather than truncating.
+6. **Claimable storage.** A lease's persistent entry outlives its term plus the
+   grace window (`MAX_LEASE_DURATION_SECS = 30 days`).
+7. **Checked math.** Deposit, payout, refund and timestamp arithmetic abort on
+   overflow rather than truncating.
+8. **Consented early exit.** An early cancellation releases `rate × served_calls`
+9. **Conservation.** For every settlement, `payout + refund == locked_deposit`.
+10. **Single release.** A settled lease can never be settled or revoked again
+   (`LeaseAlreadySettled`), and a finalized settlement is persisted before any
+   token call.
+11. **Bounded claim.** A provider can never receive more than
+   `allocated_calls × rate_per_call`, and only for a service it owns.
+12. **Locked while disputed.** No payout leaves escrow while a challenge is
    active; only the admin can resolve it.
-5. **Consented early exit.** An early cancellation releases `rate × served_calls`
+13. **Consented early exit.** An early cancellation releases `rate × served_calls`
    to the provider and `rate × unused_calls` to the consumer, with
    `payout + refund == locked_deposit`, and only after the provider approves.
-6. **Guaranteed exit.** Every lease has a consumer path to a full refund, through
+14. **Guaranteed exit.** Every lease has a consumer path to a full refund, through
    the revoke path, the challenge path or an approved early cancellation.
-7. **Checked math.** Deposit, payout and timestamp arithmetic abort on overflow
+15. **Checked math.** Deposit, payout and timestamp arithmetic abort on overflow
    rather than truncating.
-8. **Claimable storage.** A lease's persistent entry outlives its term plus the
+16. **Claimable storage.** A lease's persistent entry outlives its term plus the
    grace window (`MAX_LEASE_DURATION_SECS = 30 days`), so does the revocation
    marker recorded against it, and settlement entries are kept for the standard
    persistent horizon.
-9. **Funded, computable prices.** `register_service` rejects `rate_per_call`
+17. **Funded, computable prices.** `register_service` rejects `rate_per_call`
    above `MAX_RATE_PER_CALL`, and `create_lease` rejects a
    `rate_per_call × requested_calls` above `MAX_LEASE_DEPOSIT`. The two bounds
    are the same number, so every listed price can fund at least a one-call lease
    and no accepted lease can quote a deposit `i128` cannot hold.
-10. **Refund ownership.** Whoever created a lease — consumer or delegate — the
+18. **Refund ownership.** Whoever created a lease — consumer or delegate — the
     **consumer** is debited, is the refund recipient, and is the only address
     that can revoke.
-11. **Distinct closure.** A lease closed by the provider reads `Settled`; one
+19. **Distinct closure.** A lease closed by the provider reads `Settled`; one
     reclaimed by the consumer or ended by a cancellation the provider declined
     reads differently from revenue. Only finalized settlements that paid the
     provider enter `service_stats`.
-12. **Single owner.** `Lease.consumer` is the only ownership record, so a
+20. **Single owner.** `Lease.consumer` is the only ownership record, so a
     transfer moves access and the refund path in one save. A proposed settlement
     freezes that field until the dispute is resolved.
 
@@ -506,6 +654,10 @@ These must hold for every reachable state. They are asserted in tests.
 | `Admin`, `Token` | instance | configuration; instance TTL is bumped on every state change |
 | `PendingAdmin` | instance | at most one admin hand-over awaiting acceptance; cleared on accept or cancel |
 | `ServiceCount`, `LeaseCount` | instance | monotonic id counters |
+| `Service(u64)` | persistent | TTL extended on save and on read |
+| `Lease(u64)` | persistent | TTL extended on save and on read to cover term + grace |
+| `ServiceReceiptKey(u64)` | persistent | optional ed25519 key for signed receipts |
+| `Claimable(Address)` | persistent | pull-payment balance, removed when claimed |
 | `SchemaVersion` | instance | storage schema the data conforms to; state-changing calls stop while it differs from the running Wasm's |
 | `Service(u64)` | persistent | TTL extended on save, on `create_lease` and by `bump_service`, never by a read |
 | `Lease(u64)` | persistent | TTL extended on save and by `bump_lease`, never by a read |
@@ -560,6 +712,30 @@ takes a `service_id` and extends one record without loading it, and finding the
 index key means reading the record — the cost it exists to avoid. A provider that
 needs a durable index across months of inactivity is the case an explicit index
 bump would serve, and it is not implemented here.
+
+### Consumer lease discovery
+
+`leases_for_consumer(consumer, after, limit)` returns a bounded page of lease
+ids in ascending creation order. `limit` must be between 1 and `MAX_PAGE_SIZE`;
+`after` is the zero-based position in that consumer's append-only index, and
+the response's `next` value is the cursor for the following page. `done` means
+the index has no more entries. A page may contain fewer current lease ids than
+its requested limit because transferred leases remain as stale entries in the
+former owner's index; the read filters those against `Lease.consumer` and
+advances `next` across every inspected entry. The new owner sees the transferred
+lease in their own index. As with provider pages, this read does not extend TTLs.
+
+### Permanent service retirement
+
+The service provider can call `retire_service` once a listing must be shut down
+permanently. Retirement pauses the service and stores a separate permanent
+marker, leaving the existing `Service` storage shape unchanged. `is_service_retired`
+exposes that state. Retired services reject activation, service configuration
+updates and new leases; the provider cannot reactivate or reconfigure one.
+Leases created before retirement retain their normal settlement, challenge,
+cancellation and consumer refund paths. The `service_retired` event records the
+service id, provider and event schema version. Repeating retirement is an
+idempotent success and republishes the event.
 
 ## Read next
 

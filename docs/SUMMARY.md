@@ -24,6 +24,7 @@
 - [Developer guide](developer-guide.md)
 - [Deployment](deployment.md)
 - [Mainnet runbook](mainnet-runbook.md)
+- [Emergency pause and resume runbook](incident-response.md)
 - [Troubleshooting](troubleshooting.md)
 - [Protocol FAQ](faq.md)
 
@@ -41,6 +42,8 @@
   - [Revenue splits (#133)](design/133-revenue-splits.md)
   - [Transferable leases (#134)](design/transferable-leases.md)
   - [Optional oracle attestation (#136)](design/136-oracle-attestation.md)
+  - [Threshold attestation (#311)](design/311-threshold-attestation.md)
+  - [Single escrow token and fee model (#286)](design/286-single-escrow-token-and-fee-model.md)
 - [Release notes: v0.2.1](releases/v0.2.1.md)
 - [Release notes: v0.2.0](releases/v0.2.0.md)
 - [Release notes: v0.1.0](releases/v0.1.0.md)

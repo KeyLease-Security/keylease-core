@@ -84,6 +84,13 @@ SERVICE_NAME="${SERVICE_NAME:-keylease-demo}"
 KEYLEASE_GENERATE_KEY="${KEYLEASE_GENERATE_KEY:-}"
 KEYLEASE_ALLOW_MAINNET="${KEYLEASE_ALLOW_MAINNET:-}"
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+# Sourced at runtime; standalone shellcheck without -x does not follow external files.
+# shellcheck source=scripts/lib/common.sh disable=SC1091
+. "$REPO_ROOT/scripts/lib/common.sh"
+
 MODE="deploy"
 DRY_RUN=0
 while [ $# -gt 0 ]; do
@@ -94,23 +101,20 @@ while [ $# -gt 0 ]; do
     --deploy)          MODE="deploy" ;;
     --dry-run)         DRY_RUN=1 ;;
     -h|--help)
-      awk 'NR > 1 { if ($0 ~ /^set -euo pipefail/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+      kl_usage_from_header "${BASH_SOURCE[0]}"
       exit 0
       ;;
-    *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    *) kl_unknown_arg "$1" ;;
   esac
   shift
 done
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
-
 REGISTRY_WASM="$REPO_ROOT/target/wasm32v1-none/release/keylease_registry.wasm"
 
-step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
-info() { printf '    %s\n' "$*"; }
-warn() { printf '\n\033[1;33mwarning:\033[0m %s\n' "$*"; }
-die()  { printf '\n\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+step() { kl_step "$@"; }
+info() { kl_info "$@"; }
+warn() { kl_warn "$@"; }
+die()  { kl_die "$@"; }
 
 # ---------------------------------------------------------------------------
 # Network guard
@@ -121,15 +125,7 @@ die()  { printf '\n\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 # one invocation.
 # ---------------------------------------------------------------------------
 
-case "$NETWORK" in
-  mainnet)
-    if [ "$KEYLEASE_ALLOW_MAINNET" != "1" ]; then
-      die "refusing NETWORK=mainnet: mainnet deployment is deferred until the contract is audited.
-     Set KEYLEASE_ALLOW_MAINNET=1 for this invocation to override, for example:
-       KEYLEASE_ALLOW_MAINNET=1 NETWORK=mainnet $0 --dry-run"
-    fi
-    ;;
-esac
+kl_guard_mainnet "$NETWORK" "$KEYLEASE_ALLOW_MAINNET" "NETWORK" "$0"
 
 banner_network() {
   local mode_note=""
@@ -154,45 +150,11 @@ banner_network() {
 # that the caller's $(...) capture does not swallow it.
 # ---------------------------------------------------------------------------
 
-exec 3>&1
+kl_init_dry_run
 
-format_cmd() {
-  local out="" arg
-  for arg in "$@"; do
-    if [ -z "$out" ]; then
-      out="$(printf '%q' "$arg")"
-    else
-      out="$out $(printf '%q' "$arg")"
-    fi
-  done
-  printf '%s' "$out"
-}
-
-plan() {
-  printf '    [dry-run] %s\n' "$(format_cmd "$@")" >&3
-}
-
-# run_send <command...> — a state-changing or network-touching command.
-run_send() {
-  if [ "$DRY_RUN" = "1" ]; then
-    plan "$@"
-  else
-    "$@"
-  fi
-}
-
-# run_capture <placeholder> <command...> — same, for commands whose stdout the
-# caller captures. In a dry run the placeholder is emitted instead.
-run_capture() {
-  local placeholder="$1"
-  shift
-  if [ "$DRY_RUN" = "1" ]; then
-    plan "$@"
-    printf '%s' "$placeholder"
-  else
-    "$@"
-  fi
-}
+plan() { kl_plan "$@"; }
+run_send() { kl_run_send "$@"; }
+run_capture() { kl_run_capture "$@"; }
 
 build_wasm() {
   if [ "$DRY_RUN" = "1" ]; then

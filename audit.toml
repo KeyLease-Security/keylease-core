@@ -4,4 +4,10 @@ ignore = [
     # through elliptic-curve 0.13. The affected constant-time operations are
     # not exposed by this contract. Revisit when the SDK moves to 0.7.6+.
     "RUSTSEC-2026-0387",
+    # ed25519-dalek 2.2.0, pinned by soroban-env-host 26, requires
+    # curve25519-dalek ^4 and there is no patched 4.x release (the fix is only
+    # in 5.1.0). The advisory affects only the AVX-512 backend: production
+    # builds target wasm32v1-none and host tests run on stable x86_64 without
+    # avx512ifma/avx512vl, so the vulnerable backend is never compiled.
+    "RUSTSEC-2026-0620",
 ]

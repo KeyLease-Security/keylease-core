@@ -23,6 +23,16 @@ pub struct Service {
     pub endpoint_hash: BytesN<32>,
 }
 
+/// Provider-configured per-service lease limits stored separately from `Service`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceLimits {
+    /// Maximum requested_calls allowed per lease (0 means unset).
+    pub max_calls: u32,
+    /// Maximum duration_secs allowed per lease (0 means unset).
+    pub max_duration_secs: u64,
+}
+
 /// A funded, time-bound authorization for a fixed allotment of metered calls.
 ///
 /// `created_at` was **appended** to the persisted shape, so entries written by an
@@ -54,6 +64,11 @@ pub struct Lease {
     /// `0` only ever appears on entries written before this field existed; see
     /// `crate::storage::get_lease` for how those are read.
     pub created_at: u64,
+    /// Optional consumer-chosen 32-byte reference hash for reconciliation
+    /// (for example a digest of an invoice or order id). All zeroes means
+    /// no reference was supplied, including on leases stored before this
+    /// field existed; see `crate::storage::get_lease`.
+    pub reference_hash: BytesN<32>,
 }
 
 /// Lifetime settlement totals for one service, keyed by `service_id`.
@@ -112,6 +127,54 @@ pub struct LeaseQuote {
     pub expires_at: u64,
 }
 
+/// What [`crate::KeyLeaseRegistry::preview_settlement`] computes for a lease,
+/// without proposing anything.
+///
+/// The amounts are the split `settle_lease` would save at the same ledger
+/// time for the same `verified_calls`: `earned` is the gross amount for the
+/// verified calls at the lease's locked rate, `protocol_fee` is withheld from
+/// it, `payout` is what the provider would receive, and `refund` is the
+/// unused deposit the consumer would get back. `challengeable_until` is when
+/// a proposal made now could first be finalized, so it drifts as the ledger
+/// advances.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementPreview {
+    /// Lease the preview was computed for.
+    pub lease_id: u64,
+    /// Calls the preview assumes were verified.
+    pub verified_calls: u32,
+    /// Gross amount earned: locked rate times `verified_calls`.
+    pub earned: i128,
+    /// Protocol fee that would be withheld from `earned`.
+    pub protocol_fee: i128,
+    /// Amount the provider would receive: `earned - protocol_fee`.
+    pub payout: i128,
+    /// Amount the consumer would receive: `locked_deposit - earned`.
+    pub refund: i128,
+    /// First ledger timestamp at which a proposal made now could finalize.
+    pub challengeable_until: u64,
+}
+
+/// What [`crate::KeyLeaseRegistry::preview_early_cancel`] computes for a lease,
+/// without cancelling anything.
+///
+/// The amounts are the split `approve_early_cancel` would release for the
+/// same `verified_calls`: `payout` for the calls served and `refund` for the
+/// unused remainder, together exactly the locked deposit.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlyCancelPreview {
+    /// Lease the preview was computed for.
+    pub lease_id: u64,
+    /// Calls the preview assumes were served.
+    pub verified_calls: u32,
+    /// Amount the provider would receive for the served calls.
+    pub payout: i128,
+    /// Amount the consumer would receive for the unused calls.
+    pub refund: i128,
+}
+
 /// One page of a provider's service list, as returned by
 /// [`crate::KeyLeaseRegistry::services_for_provider`].
 #[contracttype]
@@ -122,6 +185,18 @@ pub struct ProviderServicePage {
     /// How many index entries this call consumed. Pass it back as `after`.
     pub next: u32,
     /// `true` once the provider's index is exhausted; `next == 0` means no index.
+    pub done: bool,
+}
+
+/// One page of a consumer's currently owned lease ids.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConsumerLeasePage {
+    /// Lease ids the consumer owns right now, ascending by id.
+    pub lease_ids: Vec<u64>,
+    /// How many index entries this call consumed. Pass it back as `after`.
+    pub next: u32,
+    /// `true` once the consumer's index is exhausted; `next == 0` means no index.
     pub done: bool,
 }
 
@@ -197,6 +272,35 @@ impl LeaseStatus {
     }
 }
 
+/// A read-only snapshot of a lease and its derived admission state.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseBundle {
+    /// The stored lease (including its original allotment).
+    pub lease: Lease,
+    /// Lifecycle status at the current ledger timestamp.
+    pub status: LeaseStatus,
+    /// Calls still available, as returned by the individual view.
+    pub remaining_calls: u32,
+    /// Escrow balance as reported by the individual locked-balance view.
+    pub locked_balance: i128,
+    /// Proposed settlement, including its challenge/finalization state, if any.
+    pub settlement: BundleSettlement,
+}
+
+/// Optional settlement in a lease bundle, represented as a typed union.
+// Keep the bounded settlement inline: Box is not a Soroban ABI type. The
+// union also avoids the SDK testutils XDR conversion gap for Option<Settlement>.
+#[allow(clippy::large_enum_variant)]
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BundleSettlement {
+    /// No settlement record exists.
+    None,
+    /// The stored settlement for the lease.
+    Some(Settlement),
+}
+
 /// A signed statement from an optional attestor that a lease consumed a given
 /// number of calls.
 ///
@@ -232,6 +336,48 @@ pub struct UsageAttestation {
     pub valid_until: u64,
     /// Ed25519 signature over [`crate::usage_attestation_message`].
     pub signature: BytesN<64>,
+}
+
+/// M-of-N threshold attestor configuration for a service.
+///
+/// Configured via [`crate::KeyLeaseRegistry::set_service_attestors`]. When
+/// active, settling a lease of this service requires at least `threshold`
+/// distinct valid Ed25519 signatures from keys in `attestors`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttestorSet {
+    /// Distinct Ed25519 public keys authorized to sign usage attestations.
+    pub attestors: Vec<BytesN<32>>,
+    /// Minimum number of distinct valid signatures required to settle.
+    pub threshold: u32,
+}
+
+/// A single attestor's Ed25519 signature for a threshold usage attestation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttestorSignature {
+    /// Ed25519 public key of the signing attestor (must be in `AttestorSet::attestors`).
+    pub signer: BytesN<32>,
+    /// Ed25519 signature over [`crate::usage_attestation_message`].
+    pub signature: BytesN<64>,
+}
+
+/// A threshold-signed statement from a service's attestor set that a lease
+/// consumed a given number of calls.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThresholdUsageAttestation {
+    /// The lease this attestation was issued for.
+    pub lease_id: u64,
+    /// The service that lease belongs to.
+    pub service_id: u64,
+    /// Calls the attestors observed (and signed) for that lease.
+    pub verified_calls: u32,
+    /// Last ledger timestamp at which this attestation is accepted, inclusive.
+    pub valid_until: u64,
+    /// Distinct attestor signatures over [`crate::usage_attestation_message`],
+    /// sorted in strictly ascending lexicographical order by `signer`.
+    pub signatures: Vec<AttestorSignature>,
 }
 
 /// Lifecycle of a settlement inside the consumer challenge window.
@@ -280,6 +426,21 @@ pub struct Settlement {
     pub challenged_at: u64,
 }
 
+/// Protocol fee locked in when a settlement is proposed.
+///
+/// Stored under `DataKey::SettlementFee(lease_id)` rather than as a field on
+/// [`Settlement`] so the stored shape of `Settlement` is unchanged. The fee rate
+/// and recipient in effect when `settle_lease` proposes the split apply even if
+/// the admin changes them before the challenge window closes.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementFee {
+    /// Fee withheld from the gross amount earned for `verified_calls`.
+    pub fee: i128,
+    /// Address that receives `fee` when the settlement is finalized.
+    pub recipient: Address,
+}
+
 /// A consumer's request to end a lease early with the provider's consent.
 ///
 /// The request carries no refund amount: the provider approves it by reporting
@@ -312,4 +473,76 @@ pub struct PendingAdminTransfer {
     pub proposed_at: u64,
     /// Ledger timestamp from which the proposal can no longer be accepted.
     pub expires_at: u64,
+}
+
+/// A lease transfer that the current consumer has proposed and the recipient
+/// has not yet accepted.
+///
+/// Stored under `DataKey::PendingLeaseTransfer(lease_id)` in persistent storage.
+/// At most one proposal exists per lease; a new proposal replaces the previous
+/// one. The lease stays owned and usable by the current consumer until
+/// acceptance.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingLeaseTransfer {
+    /// Lease that would change hands.
+    pub lease_id: u64,
+    /// Current consumer that proposed the transfer.
+    pub from: Address,
+    /// Proposed recipient that must call `accept_lease_transfer`.
+    pub new_consumer: Address,
+    /// Ledger timestamp at which the proposal was made.
+    pub proposed_at: u64,
+    /// Ledger timestamp from which the proposal can no longer be accepted.
+    pub expires_at: u64,
+}
+
+/// Open challenges, ordered by lease id.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengePage {
+    /// Challenged ids that still have a live settlement.
+    pub lease_ids: Vec<u64>,
+    /// Last index candidate examined. Pass back as `after`.
+    pub next: u64,
+    /// No candidates remain beyond this page.
+    pub done: bool,
+}
+
+/// Public timing, bound and fee constants compiled into the running Wasm.
+///
+/// Returned by [`crate::KeyLeaseRegistry::get_protocol_constants`] so
+/// integrators read the live values instead of hardcoding numbers from docs
+/// that can drift after an upgrade.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolConstants {
+    /// Seconds after lease expiry during which only the provider may settle.
+    pub settle_grace_period_secs: u64,
+    /// Seconds after a settlement proposal during which the consumer may challenge.
+    pub challenge_window_secs: u64,
+    /// Seconds between proposing and executing a Wasm upgrade.
+    pub upgrade_delay_secs: u64,
+    /// Seconds a pending admin transfer remains acceptable.
+    pub admin_transfer_window_secs: u64,
+    /// Maximum lease duration in seconds.
+    pub max_lease_duration_secs: u64,
+    /// Maximum escrow deposit for one lease, in token base units.
+    pub max_lease_deposit: i128,
+    /// Maximum per-call rate a service may publish, in token base units.
+    pub max_rate_per_call: i128,
+    /// Maximum protocol fee in basis points.
+    pub max_protocol_fee_bps: u32,
+    /// Basis-point denominator for protocol fee rates.
+    pub basis_points_denominator: u32,
+    /// Maximum page size for paged views, in entries.
+    pub max_page_size: u32,
+    /// Maximum leases in one atomic refund batch.
+    pub max_revoke_batch: u32,
+    /// Maximum services in one atomic TTL bump batch.
+    pub max_bump_batch: u32,
+    /// Maximum settlements in one atomic finalization batch.
+    pub max_finalize_batch: u32,
+    /// Maximum keys in one threshold attestor set.
+    pub max_attestor_set_size: u32,
 }

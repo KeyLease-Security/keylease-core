@@ -1,7 +1,7 @@
 # Design Note: Admin Emergency Pause
 
 - **Issue:** #120
-- **Status:** Pending Maintainer Approval
+- **Status:** Shipped in v0.3.0. See the [v0.3.0 release notes](../releases/v0.3.0.md).
 - **Author:** Antigravity Agent
 - **Target Contract:** `KeyLeaseRegistry` (`contracts/registry`)
 

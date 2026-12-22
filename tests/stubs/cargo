@@ -1,7 +1,23 @@
 #!/usr/bin/env bash
-# Test stub for cargo: records argv and succeeds without building anything.
+# Test stub for cargo: records argv and emits configurable JSON diagnostics.
 set -euo pipefail
 
 printf 'cargo %s\n' "$*" >>"${STUB_LOG:-/dev/null}"
+
+if [ -n "${STUB_CARGO_FAIL_CRATE:-}" ]; then
+  case " $* " in
+    *" -p ${STUB_CARGO_FAIL_CRATE} "*) exit "${STUB_CARGO_EXIT:-1}" ;;
+  esac
+fi
+
+if [ -n "${STUB_CARGO_EXIT:-}" ] && [ "${STUB_CARGO_EXIT}" -ne 0 ] && [ -z "${STUB_CARGO_FAIL_CRATE:-}" ]; then
+  exit "${STUB_CARGO_EXIT}"
+fi
+
+if [ -n "${STUB_CARGO_JSON_FILE:-}" ] && [ -f "${STUB_CARGO_JSON_FILE}" ]; then
+  cat "${STUB_CARGO_JSON_FILE}"
+elif [ -n "${STUB_CARGO_STDOUT:-}" ]; then
+  printf '%s\n' "${STUB_CARGO_STDOUT}"
+fi
 
 exit 0
