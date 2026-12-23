@@ -56,6 +56,36 @@ use crate::types::AttestorSet;
 /// future revision changes one line.
 pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
+/// Emitted when a service's endpoint commitment is updated via `set_service_endpoint`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceEndpointUpdated {
+    /// Identifier of the service whose endpoint commitment changed.
+    #[topic]
+    pub service_id: u64,
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Provider that authorized the update.
+    pub provider: Address,
+    /// New SHA-256 commitment to the provider's service endpoint.
+    pub endpoint_hash: BytesN<32>,
+}
+
+/// Emitted when a service's per-call rate is updated via `set_service_rate`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceRateChanged {
+    /// Identifier of the service whose rate changed.
+    #[topic]
+    pub service_id: u64,
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Provider that authorized the update.
+    pub provider: Address,
+    /// New per-call rate in stroops / smallest token unit.
+    pub rate_per_call: i128,
+}
+
 /// Emitted once, when the registry is initialized.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]

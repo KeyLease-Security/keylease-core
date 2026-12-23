@@ -13487,3 +13487,67 @@ fn test_open_lease_limit_slot_freed_by_settle_cancel_revoke_and_resolve() {
         .registry
         .create_lease(&ctx.consumer, &service_id, &1, &100);
 }
+
+#[test]
+fn bump_leases_validates_bounds_duplicates_and_atomicity() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ctx, service_id) = setup_with_service(&env);
+    let l1 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10u32, &600u64);
+    let l2 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10u32, &600u64);
+
+    assert_eq!(
+        ctx.registry.try_bump_leases(&Vec::new(&env)),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+    let mut oversized = Vec::new(&env);
+    for _ in 0..21 {
+        oversized.push_back(l1);
+    }
+    assert_eq!(
+        ctx.registry.try_bump_leases(&oversized),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+
+    let mut dup = Vec::new(&env);
+    dup.push_back(l1);
+    dup.push_back(l1);
+    assert_eq!(
+        ctx.registry.try_bump_leases(&dup),
+        Err(Ok(Error::DuplicateLeaseId))
+    );
+
+    let mut missing = Vec::new(&env);
+    missing.push_back(l1);
+    missing.push_back(9999u64);
+    assert_eq!(
+        ctx.registry.try_bump_leases(&missing),
+        Err(Ok(Error::LeaseNotFound))
+    );
+
+    let mut valid = Vec::new(&env);
+    valid.push_back(l1);
+    valid.push_back(l2);
+    ctx.registry.bump_leases(&valid);
+}
+
+#[test]
+fn set_service_endpoint_and_rate_update_single_fields() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (ctx, service_id) = setup_with_service(&env);
+    let new_endpoint = BytesN::from_array(&env, &[9u8; 32]);
+    ctx.registry
+        .set_service_endpoint(&ctx.provider, &service_id, &new_endpoint);
+    let svc = ctx.registry.get_service(&service_id);
+    assert_eq!(svc.endpoint_hash, new_endpoint);
+
+    ctx.registry
+        .set_service_rate(&ctx.provider, &service_id, &250i128);
+    let svc2 = ctx.registry.get_service(&service_id);
+    assert_eq!(svc2.rate_per_call, 250i128);
+}
