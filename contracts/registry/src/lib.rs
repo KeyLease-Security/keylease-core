@@ -105,7 +105,9 @@ mod test_ed25519;
 #[cfg(test)]
 mod test_wasm;
 
-use soroban_sdk::{contract, contractimpl, token, xdr::ToXdr, Address, Bytes, BytesN, Env, String};
+use soroban_sdk::{
+    contract, contractimpl, token, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Vec,
+};
 
 pub use crate::errors::Error;
 pub use crate::events::{
@@ -116,9 +118,10 @@ pub use crate::events::{
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
     LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeCanceled,
     ProtocolFeeExecuted, ProtocolFeeProposed, ProtocolFeeSet, RegistryInitialized, SchemaMigrated,
-    ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet, ServiceOpenLeaseLimitSet,
-    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
-    UpgradeProposed, UsageDelegateChanged, EVENT_SCHEMA_VERSION,
+    ServiceAttestorSet, ServiceAttestorsSet, ServiceEndpointUpdated, ServiceLimitsSet,
+    ServiceOpenLeaseLimitSet, ServiceRateChanged, ServiceRateUpdated, ServiceRegistered,
+    ServiceRetired, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed, UsageDelegateChanged,
+    EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
@@ -1073,6 +1076,10 @@ impl KeyLeaseRegistry {
     /// at the old rate and is not altered. Only *new* leases will use the
     /// updated rate.
     ///
+    /// Combined update for both `rate_per_call` and `endpoint_hash`.
+    /// Prefer [`KeyLeaseRegistry::set_service_rate`] or
+    /// [`KeyLeaseRegistry::set_service_endpoint`] when changing only one field.
+    ///
     /// Non-positive `rate_per_call` values are rejected with `Error::InvalidRate`.
     /// Values above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,
     /// so an update cannot publish a price the listing path would have refused.
@@ -1116,6 +1123,66 @@ impl KeyLeaseRegistry {
             provider,
             rate_per_call,
             endpoint_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Update only a service's `endpoint_hash` commitment.
+    /// Only the owning provider may call this.
+    pub fn set_service_endpoint(
+        env: Env,
+        provider: Address,
+        service_id: u64,
+        endpoint_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let mut service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        service.endpoint_hash = endpoint_hash.clone();
+        storage::save_service(&env, &service);
+        ServiceEndpointUpdated {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+            endpoint_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Update only a service's `rate_per_call`.
+    /// Only the owning provider may call this.
+    pub fn set_service_rate(
+        env: Env,
+        provider: Address,
+        service_id: u64,
+        rate_per_call: i128,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let mut service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        if rate_per_call <= 0 {
+            return Err(Error::InvalidRate);
+        }
+        if rate_per_call > MAX_RATE_PER_CALL {
+            return Err(Error::RateTooHigh);
+        }
+        service.rate_per_call = rate_per_call;
+        storage::save_service(&env, &service);
+        ServiceRateChanged {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+            rate_per_call,
         }
         .publish(&env);
         Ok(())
@@ -2654,6 +2721,35 @@ impl KeyLeaseRegistry {
             return Err(Error::LeaseAlreadySettled);
         }
         storage::extend_lease_ttl(&env, &lease);
+        Ok(())
+    }
+
+    /// Permissionless bounded batch version of [`KeyLeaseRegistry::bump_lease`].
+    ///
+    /// Rejects empty or oversized batches (`> 20` ids) with `Error::InvalidBatchSize`
+    /// and duplicate ids with `Error::DuplicateLeaseId`. Validation is all-or-nothing:
+    /// any unknown or settled lease rejects the entire call before any TTL is extended.
+    pub fn bump_leases(env: Env, lease_ids: Vec<u64>) -> Result<(), Error> {
+        const MAX_BUMP_BATCH: u32 = 20;
+        if lease_ids.is_empty() || lease_ids.len() > MAX_BUMP_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+        let mut seen = soroban_sdk::Vec::new(&env);
+        let mut leases = soroban_sdk::Vec::new(&env);
+        for lease_id in lease_ids.iter() {
+            if seen.contains(lease_id) {
+                return Err(Error::DuplicateLeaseId);
+            }
+            seen.push_back(lease_id);
+            let lease = storage::get_lease(&env, lease_id)?;
+            if lease.settled {
+                return Err(Error::LeaseAlreadySettled);
+            }
+            leases.push_back(lease);
+        }
+        for lease in leases.iter() {
+            storage::extend_lease_ttl(&env, &lease);
+        }
         Ok(())
     }
 
