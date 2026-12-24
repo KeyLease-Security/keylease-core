@@ -58,20 +58,21 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 ///
 /// Bump it in the same change that alters a `DataKey` variant, a stored value
 /// shape or the meaning of a stored value, and add the matching step to
-/// `storage::migrate_step`. Purely additive changes that old entries already satisfy
-/// (a new key that defaults when absent) do not need a bump.
+/// `storage::migrate_step`. Even additive keys need a bump when older code
+/// could mis-handle state written using the new layout.
 ///
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)`, `TotalLocked`, `EscrowCap` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `UsageDelegate(u64)`, `Challenges(u32, u64)` |
+/// | `2` | Version 1 plus `PendingSettlements`, `PartialSettlement(u64)`, and `ProviderStats(Address)` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
-/// The fee keys are additive in the same way: an absent `ProtocolFeeBps` is a
-/// zero fee, an absent `FeeRecipient` is no recipient, and an absent
-/// `SettlementFee` means the proposal carries no fee.
-pub const SCHEMA_VERSION: u32 = 1;
+/// The additive keys in version 2 also default safely when absent, so `1 -> 2`
+/// needs no ledger scan or rewrite. Partial-settlement and provider totals
+/// start from their zero values.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Version reported for an initialized registry that has no `SchemaVersion`
 /// entry, i.e. one deployed before the schema was versioned.
@@ -79,9 +80,9 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 
 use crate::errors::Error;
 use crate::types::{
-    AttestorSet, CancelRequest, ConsumerLeasePage, Lease, LeasePage, PendingAdminTransfer,
-    PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade, ProviderServicePage, Service,
-    ServiceLimits, ServicePage, ServiceStats, Settlement, SettlementFee,
+    AttestorSet, CancelRequest, Lease, LeasePage, PartialSettlement, PendingAdminTransfer,
+    PendingUpgrade, ProviderServicePage, ProviderStats, Service, ServicePage, ServiceStats,
+    Settlement, SettlementFee, SettlementPage,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -200,29 +201,12 @@ pub enum DataKey {
     UsageDelegate(u64),
     /// Persistent bitmap keyed by bit shift and aligned id prefix.
     Challenges(u32, u64),
-    /// Optional per-service lease limits stored separately from `Service`.
-    ServiceLimits(u64),
-    /// Pending two-step lease transfer by lease id (persistent storage).
-    ///
-    /// Appended; an absent key means no transfer proposal is pending, so
-    /// existing lease entries and older data need no migration.
-    PendingLeaseTransfer(u64),
-    /// One-way retirement marker, kept alongside the service while it is bumped.
-    ServiceRetired(u64),
-    /// Ascending lease-id index for each current consumer, lazily filtered after transfers.
-    ConsumerLeases(Address),
-    /// Sum of `locked_deposit` still held in escrow (instance storage).
-    /// Appended; an absent key means zero.
-    TotalLocked,
-    /// Admin-configured cap on [`DataKey::TotalLocked`] (instance storage).
-    /// Appended; an absent key means no cap.
-    EscrowCap,
-    /// Pending, time-locked protocol fee change (instance storage).
-    PendingProtocolFee,
-    /// Optional per-service cap on unsettled leases per consumer.
-    ServiceOpenLeaseLimit(u64),
-    /// Unsettled lease count for a consumer and service.
-    ConsumerOpenLeases(u64, Address),
+    /// Ordered lease ids with pending settlements, used by keeper pagination.
+    PendingSettlements,
+    /// Calls and escrow remaining after partial settlements, keyed by lease id.
+    PartialSettlement(u64),
+    /// Lifetime provider settlement totals, keyed by provider address.
+    ProviderStats(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +276,8 @@ pub fn migrate_step(_env: &Env, from: u32) -> Result<(), Error> {
         // 0 -> 1: the layout is unchanged; versioning only adds the
         // `SchemaVersion` stamp, which the caller writes after the last step.
         0 => Ok(()),
+        // 1 -> 2: appended keys are optional derived state and default safely.
+        1 => Ok(()),
         _ => Err(Error::SchemaVersionUnsupported),
     }
 }
@@ -1192,6 +1178,93 @@ pub fn save_settlement(env: &Env, settlement: &Settlement) {
     env.storage()
         .persistent()
         .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+
+    let index_key = DataKey::PendingSettlements;
+    let mut ids: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&index_key)
+        .unwrap_or(Vec::new(env));
+    if settlement.state == crate::types::SettlementState::Pending
+        && !ids.iter().any(|id| id == settlement.lease_id)
+    {
+        ids.push_back(settlement.lease_id);
+        env.storage().persistent().set(&index_key, &ids);
+        env.storage().persistent().extend_ttl(
+            &index_key,
+            LEDGER_BUMP_THRESHOLD,
+            LEDGER_BUMP_EXTEND,
+        );
+    } else if settlement.state != crate::types::SettlementState::Pending {
+        let mut retained = Vec::new(env);
+        for id in ids.iter() {
+            if id != settlement.lease_id {
+                retained.push_back(id);
+            }
+        }
+        env.storage().persistent().set(&index_key, &retained);
+        env.storage().persistent().extend_ttl(
+            &index_key,
+            LEDGER_BUMP_THRESHOLD,
+            LEDGER_BUMP_EXTEND,
+        );
+    }
+}
+
+pub fn save_partial_settlement(env: &Env, lease_id: u64, partial: &PartialSettlement) {
+    let key = DataKey::PartialSettlement(lease_id);
+    env.storage().persistent().set(&key, partial);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+}
+
+pub fn get_partial_settlement(env: &Env, lease_id: u64) -> Option<PartialSettlement> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::PartialSettlement(lease_id))
+}
+
+pub fn remove_partial_settlement(env: &Env, lease_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PartialSettlement(lease_id));
+}
+
+pub fn get_settlements_ready(env: &Env, start: u64, limit: u32) -> SettlementPage {
+    let ids: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::PendingSettlements)
+        .unwrap_or(Vec::new(env));
+    let mut settlements = Vec::new(env);
+    let mut next = start.max(1);
+    let end = next.saturating_add(limit as u64);
+    let now = env.ledger().timestamp();
+
+    while next < end {
+        let Some(id) = ids.get(next.saturating_sub(1) as u32) else {
+            break;
+        };
+        if let Some(settlement) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Settlement>(&DataKey::Settlement(id))
+        {
+            if settlement.state == crate::types::SettlementState::Pending
+                && now >= settlement.challengeable_until
+            {
+                settlements.push_back(settlement);
+            }
+        }
+        next += 1;
+    }
+
+    SettlementPage {
+        settlements,
+        next_start: next,
+        done: next > ids.len() as u64,
+    }
 }
 
 /// Lock the protocol fee for a proposed settlement.
@@ -1298,6 +1371,94 @@ pub fn record_settlement(
     Ok(())
 }
 
+/// Pure lookup for lifetime totals across all of a provider's services.
+pub fn get_provider_stats(env: &Env, provider: &Address) -> ProviderStats {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ProviderStats(provider.clone()))
+        .unwrap_or(ProviderStats::zero())
+}
+
+/// Add a finalized settlement to provider-level totals.
+pub fn record_provider_settlement(
+    env: &Env,
+    provider: &Address,
+    settled_calls: u32,
+    payout: i128,
+) -> Result<(), Error> {
+    let key = DataKey::ProviderStats(provider.clone());
+    let mut stats: ProviderStats = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(ProviderStats::zero());
+    stats.settled_leases = stats.settled_leases.checked_add(1).ok_or(Error::Overflow)?;
+    stats.settled_calls = stats
+        .settled_calls
+        .checked_add(settled_calls as u64)
+        .ok_or(Error::Overflow)?;
+    stats.total_payout = stats
+        .total_payout
+        .checked_add(payout)
+        .ok_or(Error::Overflow)?;
+    env.storage().persistent().set(&key, &stats);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+    Ok(())
+}
+
+/// Record the call and payout portion of an active partial settlement.
+/// It does not increment settled_leases because the lease remains active.
+pub fn record_partial_settlement(
+    env: &Env,
+    service_id: u64,
+    provider: &Address,
+    settled_calls: u32,
+    payout: i128,
+) -> Result<(), Error> {
+    let service_key = DataKey::ServiceStats(service_id);
+    let mut service_stats: ServiceStats = env
+        .storage()
+        .persistent()
+        .get(&service_key)
+        .unwrap_or(ServiceStats::zero());
+    service_stats.settled_calls = service_stats
+        .settled_calls
+        .checked_add(settled_calls as u64)
+        .ok_or(Error::Overflow)?;
+    service_stats.total_payout = service_stats
+        .total_payout
+        .checked_add(payout)
+        .ok_or(Error::Overflow)?;
+    env.storage().persistent().set(&service_key, &service_stats);
+    env.storage()
+        .persistent()
+        .extend_ttl(&service_key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+
+    let provider_key = DataKey::ProviderStats(provider.clone());
+    let mut provider_stats: ProviderStats = env
+        .storage()
+        .persistent()
+        .get(&provider_key)
+        .unwrap_or(ProviderStats::zero());
+    provider_stats.settled_calls = provider_stats
+        .settled_calls
+        .checked_add(settled_calls as u64)
+        .ok_or(Error::Overflow)?;
+    provider_stats.total_payout = provider_stats
+        .total_payout
+        .checked_add(payout)
+        .ok_or(Error::Overflow)?;
+    env.storage()
+        .persistent()
+        .set(&provider_key, &provider_stats);
+    env.storage()
+        .persistent()
+        .extend_ttl(&provider_key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+    Ok(())
+}
+
 /// Record that `lease` was reclaimed by its consumer instead of settled.
 pub fn mark_lease_revoked(env: &Env, lease: &Lease) {
     let key = DataKey::LeaseRevoked(lease.lease_id);
@@ -1392,15 +1553,59 @@ pub fn get_settlement(env: &Env, lease_id: u64) -> Result<Settlement, Error> {
     Ok(settlement)
 }
 
+#[contracttype]
+struct LegacyCancelRequest {
+    lease_id: u64,
+    requested_at: u64,
+}
+
 pub fn get_cancel_request(env: &Env, lease_id: u64) -> Option<CancelRequest> {
     let key = DataKey::CancelRequest(lease_id);
-    let request = env.storage().persistent().get(&key);
-    if request.is_some() {
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+    let val: Val = env.storage().persistent().get(&key)?;
+    let map = Map::<Symbol, Val>::try_from_val(env, &val).ok()?;
+
+    let request = if map.contains_key(Symbol::new(env, "expires_at")) {
+        CancelRequest::try_from_val(env, &val).ok()?
+    } else {
+        let legacy = LegacyCancelRequest::try_from_val(env, &val).ok()?;
+        CancelRequest {
+            lease_id: legacy.lease_id,
+            requested_at: legacy.requested_at,
+            expires_at: legacy
+                .requested_at
+                .saturating_add(crate::CANCEL_REQUEST_VALIDITY_SECS),
+        }
+    };
+
+    if env.ledger().timestamp() >= request.expires_at {
+        env.storage().persistent().remove(&key);
+        return None;
     }
-    request
+
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+    Some(request)
+}
+
+pub fn peek_cancel_request(env: &Env, lease_id: u64) -> Option<CancelRequest> {
+    let val: Val = env
+        .storage()
+        .persistent()
+        .get(&DataKey::CancelRequest(lease_id))?;
+    let map = Map::<Symbol, Val>::try_from_val(env, &val).ok()?;
+    if map.contains_key(Symbol::new(env, "expires_at")) {
+        CancelRequest::try_from_val(env, &val).ok()
+    } else {
+        let legacy = LegacyCancelRequest::try_from_val(env, &val).ok()?;
+        Some(CancelRequest {
+            lease_id: legacy.lease_id,
+            requested_at: legacy.requested_at,
+            expires_at: legacy
+                .requested_at
+                .saturating_add(crate::CANCEL_REQUEST_VALIDITY_SECS),
+        })
+    }
 }
 
 pub fn remove_cancel_request(env: &Env, lease_id: u64) {

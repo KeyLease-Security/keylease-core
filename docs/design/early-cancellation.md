@@ -110,7 +110,7 @@ wait for expiry + grace and revoke.
 | Request twice | `CancellationAlreadyRequested` |
 | Approve/reject without a request | `CancellationNotRequested` |
 | Approve with `verified_calls > allocated_calls` | `InvalidCalls` |
-| Approve after expiry | allowed, if the request was filed before expiry |
+| Approve after expiry | allowed, if the request was filed before expiry and remains within `CANCEL_REQUEST_VALIDITY_SECS` (7 days) |
 | Settle after approval | `LeaseAlreadySettled` |
 | Revoke after approval | `LeaseAlreadySettled` |
 
@@ -149,6 +149,7 @@ carries no funds and is harmless.
 | 25 | `CancellationNotRequested` | no pending request |
 | 26 | `CancellationAlreadyRequested` | a request is already pending |
 | 27 | `LeaseExpired` | early cancellation is only for active leases |
+| 56 | `CancellationExpired` | the request validity window has elapsed |
 
 ## Safety analysis
 
@@ -160,8 +161,9 @@ carries no funds and is harmless.
   `settle_lease` and `revoke_expired_lease` reject a settled lease.
 - **No expired-lease shortcut.** A request cannot be filed after expiry, so the
   consumer cannot use approval to bypass the provider's 24-hour grace window at
-  the last moment. A request filed before expiry may be approved after it; the
-  provider is the one choosing that timing.
+  the last moment. A request filed before expiry may be approved after it only
+  within `CANCEL_REQUEST_VALIDITY_SECS` (7 days); an expired request is removed
+  and can be replaced by filing again while the lease is active.
 - **No grief via pending requests.** The consumer can withdraw or request again,
   but a pending request never blocks use, settlement, or revocation. The provider
   can reject at any time.

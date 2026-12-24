@@ -48,6 +48,10 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_cancel_lease_transfer().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_accept_lease_transfer().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_settle_lease().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_settle_lease_partial().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_partial_settle_lease().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_settle_lease_partial_attested().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_partial_settle_threshold().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_settle_lease_attested().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_settle_lease_threshold_attested().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_finalize_settlement().to_vec(),
@@ -84,6 +88,9 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_preview_early_cancel().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_lease_status().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_service_stats().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_provider_stats().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_settlements_ready_to_finalize().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_settlements_ready().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_remaining_calls().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_locked_balance().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_settlement().to_vec(),
@@ -117,19 +124,8 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         .push(ScSpecEntry::from_xdr(crate::BundleSettlement::spec_xdr(), Limits::none()).unwrap());
 
     entries.push(ScSpecEntry::from_xdr(crate::ChallengePage::spec_xdr(), Limits::none()).unwrap());
-    entries.push(ScSpecEntry::from_xdr(crate::ServiceLimits::spec_xdr(), Limits::none()).unwrap());
-    entries
-        .push(ScSpecEntry::from_xdr(crate::ConsumerLeasePage::spec_xdr(), Limits::none()).unwrap());
-    entries
-        .push(ScSpecEntry::from_xdr(crate::SettlementPreview::spec_xdr(), Limits::none()).unwrap());
-    entries.push(
-        ScSpecEntry::from_xdr(crate::EarlyCancelPreview::spec_xdr(), Limits::none()).unwrap(),
-    );
-    entries
-        .push(ScSpecEntry::from_xdr(crate::ProtocolConstants::spec_xdr(), Limits::none()).unwrap());
-    entries.push(
-        ScSpecEntry::from_xdr(crate::PendingProtocolFee::spec_xdr(), Limits::none()).unwrap(),
-    );
+    entries.push(ScSpecEntry::from_xdr(crate::ProviderStats::spec_xdr(), Limits::none()).unwrap());
+    entries.push(ScSpecEntry::from_xdr(crate::SettlementPage::spec_xdr(), Limits::none()).unwrap());
 
     // Events
     let events: Vec<Vec<u8>> = vec![

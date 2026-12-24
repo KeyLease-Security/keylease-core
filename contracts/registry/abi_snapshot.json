@@ -854,8 +854,150 @@
   },
   {
     "function_v0": {
-      "doc": "Transfer a lease directly to a new consumer in one step, moving the\\naccess right and the refund path together. Requires the current\\nconsumer's auth.\\n\\nThis is the immediate alternative to the two-step\\n[`KeyLeaseRegistry::propose_lease_transfer`] /\\n[`KeyLeaseRegistry::accept_lease_transfer`] flow: the new consumer does\\nnot have to accept it, so a mistyped address permanently receives the\\nlease. Prefer the propose-and-accept flow; use this entry point only when\\nthe recipient is already verified and an immediate move is required.\\nA direct transfer clears any pending transfer proposal for the lease.\\n\\nBecause the provider and every settlement path read `lease.consumer`, a\\nlater settlement refunds `new_consumer` and the old consumer loses both\\nthe access right and any claim on the deposit.\\n\\nOnly an unsettled, unrevoked lease can change hands. A settled lease has\\nno rights left to transfer, and a settled lease is exactly what a\\nproposed settlement produces, so a lease inside a challenge window cannot\\nbe moved out fro",
-      "name": "transfer_lease",
+      "doc": "Pay a provider for an additional, cumulative usage slice without closing\\nthe lease or its remaining allotment.\\n\\n`verified_calls` is cumulative for the lease and must be greater than\\nthe previously reported count. Only the newly reported calls are paid.",
+      "name": "settle_lease_partial",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Alias for `settle_lease_partial` with the same metered partial semantics.",
+      "name": "partial_settle_lease",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Attested cumulative partial settlement.\\n\\nThe attestation binds the lease, service, cumulative call count and\\nvalidity window. Only calls reported since the prior partial settlement\\nare paid.",
+      "name": "settle_lease_partial_attested",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "UsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Threshold-attested cumulative partial settlement.\\n\\nThe attestation must meet the configured threshold for the service.\\nOnly calls reported since the prior partial settlement are paid.",
+      "name": "partial_settle_threshold",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "ThresholdUsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Settle a lease using a signed usage attestation. Requires provider auth.\\n\\nThe attestation must be signed by the service's registered attestor over\\n[`usage_attestation_message`], and it must name this lease, this service\\nand this exact `verified_calls` (`AttestationMismatch`, `AttestationStale`\\notherwise). Verification happens before any state changes or token\\ntransfers, so a rejected attestation costs the caller nothing but the fee.\\n\\nEvery non-attestation rule of [`KeyLeaseRegistry::settle_lease`] still\\napplies: the lease must be settleable, the caller must own the service,\\nand the lease can only be settled once. A service with no attestor\\nconfigured is rejected with `AttestorNotConfigured` rather than treated\\nas attested \\xe2\\x80\\x94 there would be no key to check the signature against.",
+      "name": "settle_lease_attested",
       "inputs": [
         {
           "doc": "",
@@ -1847,6 +1989,86 @@
   },
   {
     "function_v0": {
+      "doc": "Lifetime settlement totals across every service owned by `provider`.",
+      "name": "provider_stats",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "udt": {
+            "name": "ProviderStats"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Paginated keeper view of pending settlements whose challenge window closed.",
+      "name": "settlements_ready_to_finalize",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "start",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "SettlementPage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Alias with the concise `settlements_ready` name.",
+      "name": "settlements_ready",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "start",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "SettlementPage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Number of calls still available on a lease (zero once settled/expired).\\nNumber of calls still available on a lease (zero once settled/expired).\\nPure read.\\n\\nA revoked lease reports `0` like any other final lease: its allotment\\nexpired unused and the deposit is gone, so there is nothing left to\\nauthorize. The provider's earned count for a revoked lease is the\\n`used_calls` field itself, which revocation leaves at `0`.",
       "name": "remaining_calls",
       "inputs": [
@@ -2254,6 +2476,70 @@
     }
   },
   {
+    "udt_struct_v0": {
+      "doc": "Lifetime settlement totals across every service owned by one provider.",
+      "lib": "",
+      "name": "ProviderStats",
+      "fields": [
+        {
+          "doc": "Sum of verified calls paid across all provider settlements.",
+          "name": "settled_calls",
+          "type_": "u64"
+        },
+        {
+          "doc": "Settled leases, plus partial settlements that have been fully settled later.",
+          "name": "settled_leases",
+          "type_": "u64"
+        },
+        {
+          "doc": "Sum of net tokens paid to the provider across all services.",
+          "name": "total_payout",
+          "type_": "i128"
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
+      "doc": "One bounded page of settlements ready for keeper finalization.",
+      "lib": "",
+      "name": "SettlementPage",
+      "fields": [
+        {
+          "doc": "True once the settlement id index has been exhausted.",
+          "name": "done",
+          "type_": "bool"
+        },
+        {
+          "doc": "Index into the pending-settlement list this call did not read; pass back\\nas `start`.",
+          "name": "next_start",
+          "type_": "u64"
+        },
+        {
+          "doc": "Pending, challenge-free settlements whose window has closed.",
+          "name": "settlements",
+          "type_": {
+            "vec": {
+              "element_type": {
+                "udt": {
+                  "name": "Settlement"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted once, when the registry is initialized.",
+      "lib": "",
+      "name": "RegistryInitialized",
+      "prefix_topics": [
+        "registry_initialized"
+      ],
+      "params": [
     "function_v0": {
       "doc": "Read a service's per-consumer open-lease cap (`None` means no cap).",
       "name": "get_service_open_lease_limit",
@@ -4452,89 +4738,9 @@
           "value": 55
         },
         {
-          "doc": "A service batch contains a repeated id.",
-          "name": "DuplicateServiceId",
+          "doc": "A pending early-cancellation request has passed its validity window.",
+          "name": "CancellationExpired",
           "value": 56
-        },
-        {
-          "doc": "Requested calls or duration exceeds the service's configured lease limits.",
-          "name": "ServiceLimitExceeded",
-          "value": 57
-        },
-        {
-          "doc": "The single-key attestor public key is all zeroes, which cannot verify\\nany Ed25519 signature and would block every attested settlement.",
-          "name": "InvalidAttestorKey",
-          "value": 58
-        },
-        {
-          "doc": "`propose_upgrade` was called with an all-zero Wasm hash, which names no\\nuploaded artifact and could only fail after the upgrade delay.",
-          "name": "InvalidWasmHash",
-          "value": 59
-        },
-        {
-          "doc": "The registry contract's own address cannot be configured as the escrow\\ntoken.",
-          "name": "InvalidToken",
-          "value": 60
-        },
-        {
-          "doc": "The address passed to `set_token` did not answer the read-only SEP-41\\n`balance` probe.",
-          "name": "InvalidTokenInterface",
-          "value": 61
-        },
-        {
-          "doc": "No lease transfer proposal is pending for the lease.",
-          "name": "NoPendingLeaseTransfer",
-          "value": 62
-        },
-        {
-          "doc": "The pending lease transfer is past its `expires_at` and can no longer\\nbe accepted. The current consumer must propose again.",
-          "name": "LeaseTransferExpired",
-          "value": 63
-        },
-        {
-          "doc": "The provider retired the service, so it can no longer be used for new leases.",
-          "name": "ServiceRetired",
-          "value": 64
-        },
-        {
-          "doc": "Creating the lease would push the total escrowed value above the\\nadmin-configured cap set with `set_escrow_cap`.",
-          "name": "EscrowCapExceeded",
-          "value": 65
-        },
-        {
-          "doc": "`set_escrow_cap` was given a non-positive cap, or one below the value\\nalready locked in escrow.",
-          "name": "InvalidEscrowCap",
-          "value": 66
-        },
-        {
-          "doc": "The escrow token cannot be changed while any lease is unsettled or a\\nsettlement remains pending.",
-          "name": "EscrowTokenLocked",
-          "value": 67
-        },
-        {
-          "doc": "No protocol fee change is pending.",
-          "name": "NoPendingProtocolFee",
-          "value": 68
-        },
-        {
-          "doc": "A pending protocol fee change cannot execute before its delay elapses.",
-          "name": "ProtocolFeeDelayNotElapsed",
-          "value": 69
-        },
-        {
-          "doc": "The open-lease limit must be positive when set.",
-          "name": "InvalidOpenLeaseLimit",
-          "value": 70
-        },
-        {
-          "doc": "The consumer already holds the configured open-lease limit.",
-          "name": "OpenLeaseLimitExceeded",
-          "value": 71
-        },
-        {
-          "doc": "An attestation's validity window exceeds the maximum allowed duration.",
-          "name": "AttestationValidityTooLong",
-          "value": 72
         }
       ]
     }

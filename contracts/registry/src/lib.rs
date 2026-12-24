@@ -125,11 +125,10 @@ pub use crate::events::{
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
-    AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
-    ConsumerLeasePage, EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
-    PendingAdminTransfer, PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade,
-    ProtocolConstants, ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats,
-    Settlement, SettlementFee, SettlementPreview, SettlementState, ThresholdUsageAttestation,
+    AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage, Lease,
+    LeaseBundle, LeasePage, LeaseQuote, LeaseStatus, PartialSettlement, PendingAdminTransfer,
+    PendingUpgrade, ProviderServicePage, ProviderStats, Service, ServicePage, ServiceStats,
+    Settlement, SettlementFee, SettlementPage, SettlementState, ThresholdUsageAttestation,
     UsageAttestation,
 };
 
@@ -142,7 +141,7 @@ soroban_sdk::contractmeta!(key = "eventSchemaVersion", val = "2");
 // The storage schema this Wasm reads and writes (`storage::SCHEMA_VERSION`),
 // readable before the Wasm is installed, so a reviewer can tell from the
 // uploaded artifact whether an upgrade will need `migrate`.
-soroban_sdk::contractmeta!(key = "storageSchemaVersion", val = "1");
+soroban_sdk::contractmeta!(key = "storageSchemaVersion", val = "2");
 soroban_sdk::contractmeta!(
     key = "description",
     val = "Time-bound micro-leases for API/RPC access, escrowed with SEP-41 tokens on Stellar."
@@ -155,6 +154,9 @@ soroban_sdk::contractmeta!(
 /// Grace period after lease expiry during which the provider may still settle.
 /// After this window elapses, the consumer may reclaim the full deposit.
 pub const SETTLE_GRACE_PERIOD_SECS: u64 = 24 * 60 * 60;
+
+/// How long an early-cancellation request remains valid after it is filed.
+pub const CANCEL_REQUEST_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Mandatory wait between proposing and executing a Wasm upgrade.
 ///
@@ -1592,6 +1594,9 @@ impl KeyLeaseRegistry {
             &CancelRequest {
                 lease_id,
                 requested_at: now,
+                expires_at: now
+                    .checked_add(CANCEL_REQUEST_VALIDITY_SECS)
+                    .ok_or(Error::Overflow)?,
             },
         );
 
@@ -1613,6 +1618,12 @@ impl KeyLeaseRegistry {
         let lease = storage::get_lease(&env, lease_id)?;
         if lease.consumer != consumer {
             return Err(Error::Unauthorized);
+        }
+        if let Some(request) = storage::peek_cancel_request(&env, lease_id) {
+            if env.ledger().timestamp() >= request.expires_at {
+                storage::remove_cancel_request(&env, lease_id);
+                return Err(Error::CancellationExpired);
+            }
         }
         if storage::get_cancel_request(&env, lease_id).is_none() {
             return Err(Error::CancellationNotRequested);
@@ -1639,6 +1650,12 @@ impl KeyLeaseRegistry {
         let lease = storage::get_lease(&env, lease_id)?;
         require_lease_provider(&env, &lease, &provider)?;
 
+        if let Some(request) = storage::peek_cancel_request(&env, lease_id) {
+            if env.ledger().timestamp() >= request.expires_at {
+                storage::remove_cancel_request(&env, lease_id);
+                return Err(Error::CancellationExpired);
+            }
+        }
         if storage::get_cancel_request(&env, lease_id).is_none() {
             return Err(Error::CancellationNotRequested);
         }
@@ -1744,6 +1761,12 @@ impl KeyLeaseRegistry {
         if lease.settled {
             return Err(Error::LeaseAlreadySettled);
         }
+        if let Some(request) = storage::peek_cancel_request(&env, lease_id) {
+            if env.ledger().timestamp() >= request.expires_at {
+                storage::remove_cancel_request(&env, lease_id);
+                return Err(Error::CancellationExpired);
+            }
+        }
         if storage::get_cancel_request(&env, lease_id).is_none() {
             return Err(Error::CancellationNotRequested);
         }
@@ -1763,7 +1786,7 @@ impl KeyLeaseRegistry {
         // otherwise `service_stats` would under-report revenue that left
         // escrow. Revocation, which pays the provider nothing, stays out.
         storage::record_settlement(&env, lease.service_id, verified_calls, payout)?;
-        storage::release_locked(&env, lease.locked_deposit)?;
+        storage::record_provider_settlement(&env, &provider, verified_calls, payout)?;
 
         let token_addr = storage::get_token(&env).ok_or(Error::TokenNotSet)?;
         let contract = env.current_contract_address();
@@ -2104,6 +2127,75 @@ impl KeyLeaseRegistry {
         Self::_settle_lease_body(env, provider, lease, verified_calls)
     }
 
+    /// Pay a provider for an additional, cumulative usage slice without closing
+    /// the lease or its remaining allotment.
+    ///
+    /// `verified_calls` is cumulative for the lease and must be greater than
+    /// the previously reported count. Only the newly reported calls are paid.
+    pub fn settle_lease_partial(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+        let lease = storage::get_lease(&env, lease_id)?;
+        if storage::get_service_attestor(&env, lease.service_id).is_some()
+            || storage::get_service_attestors(&env, lease.service_id).is_some()
+        {
+            return Err(Error::AttestationRequired);
+        }
+        Self::_settle_lease_partial_body(env, provider, lease, verified_calls)
+    }
+
+    /// Alias for `settle_lease_partial` with the same metered partial semantics.
+    pub fn partial_settle_lease(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+    ) -> Result<(), Error> {
+        Self::settle_lease_partial(env, provider, lease_id, verified_calls)
+    }
+
+    /// Attested cumulative partial settlement.
+    ///
+    /// The attestation binds the lease, service, cumulative call count and
+    /// validity window. Only calls reported since the prior partial settlement
+    /// are paid.
+    pub fn settle_lease_partial_attested(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+        attestation: UsageAttestation,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+        let lease = storage::get_lease(&env, lease_id)?;
+        verify_attestation(&env, &lease, verified_calls, &attestation)?;
+        Self::_settle_lease_partial_body(env, provider, lease, verified_calls)
+    }
+
+    /// Threshold-attested cumulative partial settlement.
+    ///
+    /// The attestation must meet the configured threshold for the service.
+    /// Only calls reported since the prior partial settlement are paid.
+    pub fn partial_settle_threshold(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+        attestation: ThresholdUsageAttestation,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+        let lease = storage::get_lease(&env, lease_id)?;
+        verify_threshold_attestation(&env, &lease, verified_calls, &attestation)?;
+        Self::_settle_lease_partial_body(env, provider, lease, verified_calls)
+    }
+
     /// Settle a lease using a signed usage attestation. Requires provider auth.
     ///
     /// The attestation must be signed by the service's registered attestor over
@@ -2112,11 +2204,11 @@ impl KeyLeaseRegistry {
     /// otherwise). Verification happens before any state changes or token
     /// transfers, so a rejected attestation costs the caller nothing but the fee.
     ///
-    /// Every non-attestation rule of [`KeyLeaseRegistry::settle_lease`] still applies: the
-    /// lease must be settleable, the caller must own the service, and the lease
-    /// can only be settled once. A service with no attestor configured is
-    /// rejected with `AttestorNotConfigured` rather than treated as
-    /// attested — there would be no key to check the signature against.
+    /// Every non-attestation rule of [`KeyLeaseRegistry::settle_lease`] still
+    /// applies: the lease must be settleable, the caller must own the service,
+    /// and the lease can only be settled once. A service with no attestor
+    /// configured is rejected with `AttestorNotConfigured` rather than treated
+    /// as attested — there would be no key to check the signature against.
     pub fn settle_lease_attested(
         env: Env,
         provider: Address,
@@ -2158,6 +2250,81 @@ impl KeyLeaseRegistry {
         Self::_settle_lease_body(env, provider, lease, verified_calls)
     }
 
+    fn _settle_lease_partial_body(
+        env: Env,
+        provider: Address,
+        mut lease: Lease,
+        verified_calls: u32,
+    ) -> Result<(), Error> {
+        if lease.settled {
+            return Err(Error::LeaseAlreadySettled);
+        }
+        if verified_calls > lease.allocated_calls {
+            return Err(Error::InvalidCalls);
+        }
+        if verified_calls <= lease.used_calls {
+            return Err(Error::InvalidCalls);
+        }
+
+        let service = storage::get_service(&env, lease.service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+
+        let mut partial =
+            storage::get_partial_settlement(&env, lease.lease_id).unwrap_or_else(|| {
+                let rate = lease
+                    .locked_deposit
+                    .checked_div(lease.allocated_calls as i128)
+                    .unwrap_or(0);
+                PartialSettlement {
+                    paid_calls: lease.used_calls,
+                    remaining_deposit: lease.locked_deposit,
+                    original_rate: rate,
+                }
+            });
+
+        if partial.paid_calls != lease.used_calls {
+            return Err(Error::Overflow);
+        }
+        let delta_calls = verified_calls
+            .checked_sub(partial.paid_calls)
+            .ok_or(Error::Overflow)?;
+        let gross = partial
+            .original_rate
+            .checked_mul(delta_calls as i128)
+            .ok_or(Error::Overflow)?;
+        if gross > partial.remaining_deposit {
+            return Err(Error::Overflow);
+        }
+        let fee = calculate_protocol_fee(gross, storage::protocol_fee_bps(&env))?;
+        let payout = gross.checked_sub(fee).ok_or(Error::Overflow)?;
+        let remaining = partial
+            .remaining_deposit
+            .checked_sub(gross)
+            .ok_or(Error::Overflow)?;
+
+        partial.paid_calls = verified_calls;
+        partial.remaining_deposit = remaining;
+        lease.used_calls = verified_calls;
+
+        storage::save_partial_settlement(&env, lease.lease_id, &partial);
+        storage::save_lease(&env, &lease);
+        storage::record_partial_settlement(&env, lease.service_id, &provider, delta_calls, payout)?;
+
+        let token_addr = storage::get_token(&env).ok_or(Error::TokenNotSet)?;
+        let contract = env.current_contract_address();
+        if payout > 0 {
+            transfer_exact(&env, &token_addr, &contract, &provider, &payout)?;
+        }
+        if fee > 0 {
+            let recipient = storage::fee_recipient(&env).ok_or(Error::FeeRecipientNotSet)?;
+            transfer_exact(&env, &token_addr, &contract, &recipient, &fee)?;
+        }
+
+        Ok(())
+    }
+
     /// Internal helper that does the actual settlement after attestation checks.
     fn _settle_lease_body(
         env: Env,
@@ -2168,6 +2335,48 @@ impl KeyLeaseRegistry {
         let preview = settlement_split(&env, &lease, verified_calls, Some(&provider))?;
         let service = storage::get_service(&env, lease.service_id)?;
         let now = env.ledger().timestamp();
+        let fully_consumed = verified_calls == lease.allocated_calls;
+        if now < lease.expires_at && !fully_consumed {
+            return Err(Error::LeaseNotSettleable);
+        }
+
+        // Settle at the rate the lease was created at, not the service's
+        // current rate: `locked_deposit` was escrowed as
+        // `original_rate * allocated_calls`, so the original rate is recovered
+        // by exact division. A later `update_service` cannot change the rate
+        // of an existing lease or its `locked_deposit`.
+        let partial = storage::get_partial_settlement(&env, lease.lease_id);
+        let (rate_per_call, remaining_deposit, prior_paid_calls) = if let Some(partial) = &partial {
+            if partial.paid_calls != lease.used_calls {
+                return Err(Error::Overflow);
+            }
+            if verified_calls < partial.paid_calls {
+                return Err(Error::InvalidCalls);
+            }
+            (
+                partial.original_rate,
+                partial.remaining_deposit,
+                partial.paid_calls,
+            )
+        } else {
+            let rate = lease
+                .locked_deposit
+                .checked_div(lease.allocated_calls as i128)
+                .ok_or(Error::Overflow)?;
+            (rate, lease.locked_deposit, lease.used_calls)
+        };
+        let delta_calls = verified_calls
+            .checked_sub(prior_paid_calls)
+            .ok_or(Error::Overflow)?;
+        let earned = rate_per_call
+            .checked_mul(delta_calls as i128)
+            .ok_or(Error::Overflow)?;
+        let refund = remaining_deposit
+            .checked_sub(earned)
+            .ok_or(Error::Overflow)?;
+        let fee_bps = storage::protocol_fee_bps(&env);
+        let protocol_fee = calculate_protocol_fee(earned, fee_bps)?;
+        let payout = earned.checked_sub(protocol_fee).ok_or(Error::Overflow)?;
         let (payout, refund, challengeable_until) =
             (preview.payout, preview.refund, preview.challengeable_until);
         // The recipient is resolved now, not at finalize, so the split a
@@ -2831,6 +3040,28 @@ impl KeyLeaseRegistry {
         Ok(storage::get_service_stats(&env, service_id))
     }
 
+    /// Lifetime settlement totals across every service owned by `provider`.
+    pub fn provider_stats(env: Env, provider: Address) -> ProviderStats {
+        storage::get_provider_stats(&env, &provider)
+    }
+
+    /// Paginated keeper view of pending settlements whose challenge window closed.
+    pub fn settlements_ready_to_finalize(
+        env: Env,
+        start: u64,
+        limit: u32,
+    ) -> Result<SettlementPage, Error> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        Ok(storage::get_settlements_ready(&env, start, limit))
+    }
+
+    /// Alias with the concise `settlements_ready` name.
+    pub fn settlements_ready(env: Env, start: u64, limit: u32) -> Result<SettlementPage, Error> {
+        Self::settlements_ready_to_finalize(env, start, limit)
+    }
+
     /// Storage schema the stored data conforms to. Pure read.
     ///
     /// `0` for a registry deployed before the schema was versioned. When this
@@ -3040,17 +3271,13 @@ fn pay_settlement(
     // proposal is made: a challenged settlement can still be overturned.
     let paid_calls = if payout == 0 {
         0
+    } else if let Some(partial) = storage::get_partial_settlement(env, settlement.lease_id) {
+        settlement.verified_calls.saturating_sub(partial.paid_calls)
     } else {
         settlement.verified_calls
     };
     storage::record_settlement(env, settlement.service_id, paid_calls, payout)?;
-    // Everything the settlement holds leaves escrow here: payout, fee and
-    // refund together equal the lease's original `locked_deposit`.
-    let released = payout
-        .checked_add(refund)
-        .and_then(|sum| sum.checked_add(protocol_fee))
-        .ok_or(Error::Overflow)?;
-    storage::release_locked(env, released)?;
+    storage::record_provider_settlement(env, &settlement.provider, paid_calls, payout)?;
 
     settlement.payout = payout;
     settlement.refund = refund;
@@ -3069,6 +3296,8 @@ fn pay_settlement(
     if refund > 0 {
         transfer_exact(env, &token_addr, &contract, &settlement.consumer, &refund)?;
     }
+
+    storage::remove_partial_settlement(env, settlement.lease_id);
 
     LeaseSettled {
         schema_version: EVENT_SCHEMA_VERSION,

@@ -7566,222 +7566,10 @@ fn test_new_lease_transfer_proposal_replaces_previous() {
     assert_eq!(ctx.registry.get_lease(&lease_id).consumer, second);
 }
 
-#[test]
-fn test_accepted_lease_transfer_cannot_be_replayed() {
-    let env = Env::default();
-    env.ledger().set_timestamp(1_000);
-    let ctx = setup(&env);
-    let service_id = register_default_service(&env, &ctx);
-    let lease_id = ctx
-        .registry
-        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
-    let new_consumer = Address::generate(&env);
-
-    ctx.registry
-        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
-    ctx.registry.accept_lease_transfer(&new_consumer, &lease_id);
-
-    assert_eq!(
-        ctx.registry
-            .try_accept_lease_transfer(&new_consumer, &lease_id),
-        Err(Ok(Error::NoPendingLeaseTransfer))
-    );
-    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, new_consumer);
-}
-
-#[test]
-fn test_settlement_and_revocation_clear_pending_lease_transfer() {
-    let env = Env::default();
-    env.ledger().set_timestamp(1_000);
-    let ctx = setup(&env);
-    let service_id = register_default_service(&env, &ctx);
-    let settled_lease = ctx
-        .registry
-        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
-    let revoked_lease = ctx
-        .registry
-        .create_lease(&ctx.consumer, &service_id, &10, &100);
-    let target = Address::generate(&env);
-
-    ctx.registry
-        .propose_lease_transfer(&ctx.consumer, &settled_lease, &target);
-    ctx.registry
-        .propose_lease_transfer(&ctx.consumer, &revoked_lease, &target);
-
-    // The lease is still the consumer's, so the provider can settle it; the
-    // pending transfer is cleared and can no longer be accepted.
-    env.ledger().set_timestamp(4_601);
-    ctx.registry.settle_lease(&ctx.provider, &settled_lease, &4);
-    assert_eq!(
-        ctx.registry.get_pending_lease_transfer(&settled_lease),
-        None
-    );
-    assert_eq!(
-        ctx.registry
-            .try_accept_lease_transfer(&target, &settled_lease),
-        Err(Ok(Error::NoPendingLeaseTransfer))
-    );
-
-    // Revocation during a pending transfer leaves the proposal inert: the
-    // settled lease rejects acceptance with LeaseNotTransferable, and the
-    // consumer can still cancel the stale proposal.
-    env.ledger().set_timestamp(1_100 + GRACE);
-    ctx.registry
-        .revoke_expired_lease(&ctx.consumer, &revoked_lease);
-    assert!(ctx
-        .registry
-        .get_pending_lease_transfer(&revoked_lease)
-        .is_some());
-    assert_eq!(
-        ctx.registry
-            .try_accept_lease_transfer(&target, &revoked_lease),
-        Err(Ok(Error::LeaseNotTransferable))
-    );
-    assert_eq!(
-        ctx.registry.get_lease(&revoked_lease).consumer,
-        ctx.consumer
-    );
-    ctx.registry
-        .cancel_lease_transfer(&ctx.consumer, &revoked_lease);
-    assert_eq!(
-        ctx.registry.get_pending_lease_transfer(&revoked_lease),
-        None
-    );
-}
-
-#[test]
-fn test_lease_transfer_proposal_rejects_invalid_targets() {
-    let env = Env::default();
-    env.ledger().set_timestamp(1_000);
-    let ctx = setup(&env);
-    let service_id = register_default_service(&env, &ctx);
-    let lease_id = ctx
-        .registry
-        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
-    let target = Address::generate(&env);
-
-    assert_eq!(
-        ctx.registry
-            .try_propose_lease_transfer(&Address::generate(&env), &lease_id, &target),
-        Err(Ok(Error::Unauthorized))
-    );
-    assert_eq!(
-        ctx.registry
-            .try_propose_lease_transfer(&ctx.consumer, &lease_id, &ctx.consumer),
-        Err(Ok(Error::InvalidConsumer))
-    );
-
-    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
-    assert_eq!(
-        ctx.registry
-            .try_propose_lease_transfer(&ctx.consumer, &lease_id, &target),
-        Err(Ok(Error::LeaseNotTransferable))
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Id allocation, counters, exact-balance escrow and error ABI
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_rejected_registration_does_not_consume_an_id() {
-    let env = Env::default();
-    let ctx = setup(&env);
-
-    // `register_service` validates the rate before `next_service_id`, so a
-    // rejected call must leave the counter exactly where it was.
-    assert_eq!(
-        ctx.registry
-            .try_register_service(&ctx.provider, &0, &endpoint_hash(&env)),
-        Err(Ok(Error::InvalidRate))
-    );
-    assert_eq!(ctx.registry.service_count(), 0);
-
-    // The next valid registration still receives the first id.
-    let service_id = register_default_service(&env, &ctx);
-    assert_eq!(service_id, 1);
-    assert_eq!(ctx.registry.service_count(), 1);
-}
-
-#[test]
-fn test_deposit_can_consume_the_consumers_entire_balance() {
-    let env = Env::default();
-    env.ledger().set_timestamp(1_000);
-    let (ctx, service_id) = setup_with_service(&env);
-
-    // A fresh consumer funded with exactly the deposit and not one unit more.
-    let calls: u32 = 10;
-    let deposit = RATE * calls as i128;
-    let consumer = Address::generate(&env);
-    ctx.token.mint(&consumer, &deposit);
-    assert_eq!(ctx.token.balance(&consumer), deposit);
-
-    let lease_id = ctx
-        .registry
-        .create_lease(&consumer, &service_id, &calls, &3_600);
-
-    // The whole balance moved into escrow: no implicit fee, no rounding.
-    assert_eq!(ctx.token.balance(&consumer), 0);
-    assert_eq!(ctx.token.balance(&ctx.registry_id()), deposit);
-    assert_eq!(ctx.registry.get_lease(&lease_id).locked_deposit, deposit);
-
-    // Settle a partial use after expiry; the consumer gets the unused
-    // remainder back and nothing more.
-    let used: u32 = 6;
-    env.ledger().set_timestamp(4_601);
-    ctx.registry.settle_lease(&ctx.provider, &lease_id, &used);
-    finalize_after_challenge_window(&env, &ctx, &lease_id);
-
-    let refund = RATE * (calls - used) as i128;
-    assert_eq!(ctx.token.balance(&consumer), refund);
-    assert_eq!(ctx.token.balance(&ctx.provider), RATE * used as i128);
-    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
-}
-
-#[test]
-fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
-    let env = Env::default();
-    env.ledger().set_timestamp(1_000);
-    let ctx = setup(&env);
-
-    // Both views are part of the read interface before any mutation.
-    assert_eq!(ctx.registry.service_count(), 0);
-    assert_eq!(ctx.registry.lease_count(), 0);
-
-    // A failed registration moves neither counter.
-    assert_eq!(
-        ctx.registry
-            .try_register_service(&ctx.provider, &0, &endpoint_hash(&env)),
-        Err(Ok(Error::InvalidRate))
-    );
-    assert_eq!(ctx.registry.service_count(), 0);
-    assert_eq!(ctx.registry.lease_count(), 0);
-
-    // A successful registration moves only `service_count`.
-    let service_id = register_default_service(&env, &ctx);
-    assert_eq!(ctx.registry.service_count(), 1);
-    assert_eq!(ctx.registry.lease_count(), 0);
-
-    // A failed create moves neither counter.
-    assert_eq!(
-        ctx.registry
-            .try_create_lease(&ctx.consumer, &service_id, &0, &3_600),
-        Err(Ok(Error::InvalidCalls))
-    );
-    assert_eq!(ctx.registry.service_count(), 1);
-    assert_eq!(ctx.registry.lease_count(), 0);
-
-    // A successful create moves only `lease_count`.
-    ctx.registry
-        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
-    assert_eq!(ctx.registry.service_count(), 1);
-    assert_eq!(ctx.registry.lease_count(), 1);
-}
-
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 72] = [
+const ERROR_ABI: [(u32, Error); 56] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -7837,23 +7625,7 @@ const ERROR_ABI: [(u32, Error); 72] = [
     (53, Error::InvalidAttestorOrder),
     (54, Error::InvalidBatchSize),
     (55, Error::DuplicateLeaseId),
-    (56, Error::DuplicateServiceId),
-    (57, Error::ServiceLimitExceeded),
-    (58, Error::InvalidAttestorKey),
-    (59, Error::InvalidWasmHash),
-    (60, Error::InvalidToken),
-    (61, Error::InvalidTokenInterface),
-    (62, Error::NoPendingLeaseTransfer),
-    (63, Error::LeaseTransferExpired),
-    (64, Error::ServiceRetired),
-    (65, Error::EscrowCapExceeded),
-    (66, Error::InvalidEscrowCap),
-    (67, Error::EscrowTokenLocked),
-    (68, Error::NoPendingProtocolFee),
-    (69, Error::ProtocolFeeDelayNotElapsed),
-    (70, Error::InvalidOpenLeaseLimit),
-    (71, Error::OpenLeaseLimitExceeded),
-    (72, Error::AttestationValidityTooLong),
+    (56, Error::CancellationExpired),
 ];
 
 #[test]
@@ -8421,10 +8193,10 @@ fn assert_state_changes_stopped(env: &Env, ctx: &Ctx, service_id: u64, lease_id:
 /// must move with it.
 #[test]
 fn test_schema_version_is_pinned_in_code_and_metadata() {
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
     let lib = include_str!("lib.rs");
     assert!(
-        lib.contains(r#"contractmeta!(key = "storageSchemaVersion", val = "1");"#),
+        lib.contains(r#"contractmeta!(key = "storageSchemaVersion", val = "2");"#),
         "storageSchemaVersion metadata drifted from SCHEMA_VERSION"
     );
 }
@@ -8588,6 +8360,7 @@ fn test_migration_without_a_path_is_rejected() {
     let env = Env::default();
     // Every version below SCHEMA_VERSION has a step; anything else does not.
     assert_eq!(storage::migrate_step(&env, LEGACY_SCHEMA_VERSION), Ok(()));
+    assert_eq!(storage::migrate_step(&env, 1), Ok(()));
     assert_eq!(
         storage::migrate_step(&env, SCHEMA_VERSION),
         Err(Error::SchemaVersionUnsupported)

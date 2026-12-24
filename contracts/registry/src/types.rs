@@ -469,6 +469,59 @@ pub struct CancelRequest {
     pub lease_id: u64,
     /// Ledger timestamp at which the consumer requested cancellation.
     pub requested_at: u64,
+    /// First ledger timestamp at which this request may no longer be acted on.
+    pub expires_at: u64,
+}
+
+/// Accounting for calls paid through an active partial settlement.
+///
+/// This is derived storage beside the immutable lease record, so a partial
+/// slice can decrement escrow and still preserve the lease's original rate.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PartialSettlement {
+    /// Calls already paid through partial settlements.
+    pub paid_calls: u32,
+    /// Original escrow not yet paid or refunded.
+    pub remaining_deposit: i128,
+    /// Original locked per-call rate at lease creation.
+    pub original_rate: i128,
+}
+
+/// One bounded page of settlements ready for keeper finalization.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementPage {
+    /// Pending, challenge-free settlements whose window has closed.
+    pub settlements: Vec<Settlement>,
+    /// Index into the pending-settlement list this call did not read; pass back
+    /// as `start`.
+    pub next_start: u64,
+    /// True once the settlement id index has been exhausted.
+    pub done: bool,
+}
+
+/// Lifetime settlement totals across every service owned by one provider.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderStats {
+    /// Settled leases, plus partial settlements that have been fully settled later.
+    pub settled_leases: u64,
+    /// Sum of verified calls paid across all provider settlements.
+    pub settled_calls: u64,
+    /// Sum of net tokens paid to the provider across all services.
+    pub total_payout: i128,
+}
+
+impl ProviderStats {
+    /// The zero totals for a provider with no recorded settlements.
+    pub const fn zero() -> Self {
+        ProviderStats {
+            settled_leases: 0,
+            settled_calls: 0,
+            total_payout: 0,
+        }
+    }
 }
 
 /// An admin hand-over that the current admin has proposed and the incoming
