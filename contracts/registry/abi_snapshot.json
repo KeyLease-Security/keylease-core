@@ -455,7 +455,7 @@
   },
   {
     "function_v0": {
-      "doc": "Update the rate_per_call and/or endpoint_hash for a service.\\nOnly the owning provider may call this.\\n\\nExisting leases keep their original rate \\xe2\\x80\\x94 `locked_deposit` is escrowed\\nat the old rate and is not altered. Only *new* leases will use the\\nupdated rate.\\n\\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\\nso an update cannot publish a price the listing path would have refused.\\nAn all-zero `endpoint_hash` is rejected with `Error::InvalidEndpointHash`,\\nmatching the registration path; the check runs before any write or event.",
+      "doc": "Update the rate_per_call and/or endpoint_hash for a service.\nOnly the owning provider may call this.\n\nExisting leases keep their original rate — `locked_deposit` is escrowed\nat the old rate and is not altered. Only *new* leases will use the\nupdated rate.\n\nCombined update for both `rate_per_call` and `endpoint_hash`.\nPrefer [`KeyLeaseRegistry::set_service_rate`] or\n[`KeyLeaseRegistry::set_service_endpoint`] when changing only one field.\n\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\nso an update cannot publish a price the listing path would have refused.\nAn all-zero `endpoint_hash` is rejected with `Error::InvalidEndpointHash`,\nmatching the registration path; the check runs before any write or event.",
       "name": "update_service",
       "inputs": [
         {
