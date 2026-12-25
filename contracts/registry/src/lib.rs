@@ -2817,6 +2817,70 @@ impl KeyLeaseRegistry {
         Ok(LeaseStatus::of(&lease, env.ledger().timestamp(), revoked))
     }
 
+    /// Read the status of up to `MAX_PAGE_SIZE` leases in one call.
+    ///
+    /// Each entry reports the lease status, the remaining calls and the state
+    /// of any proposed settlement (`Pending`, `Challenged` or `Finalized`, or
+    /// `None` when nothing was proposed). The values match
+    /// [`KeyLeaseRegistry::lease_status`], [`KeyLeaseRegistry::remaining_calls`]
+    /// and [`KeyLeaseRegistry::get_lease_bundle`]. An id with no lease is
+    /// reported in its own entry with `status: None` instead of failing the
+    /// batch. An empty list, or one longer than `MAX_PAGE_SIZE`, is rejected
+    /// with `InvalidLimit`, the same error [`KeyLeaseRegistry::get_leases`]
+    /// uses.
+    ///
+    /// Pure read: extends no TTL. Entries come back in request order, and a
+    /// repeated id is answered each time it appears.
+    pub fn lease_statuses(
+        env: Env,
+        lease_ids: soroban_sdk::Vec<u64>,
+    ) -> Result<soroban_sdk::Vec<crate::types::LeaseStatusEntry>, Error> {
+        let count = lease_ids.len();
+        if count == 0 || count > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        let now = env.ledger().timestamp();
+        let mut entries = soroban_sdk::Vec::new(&env);
+        for lease_id in lease_ids.iter() {
+            let entry = match storage::get_lease(&env, lease_id) {
+                Ok(lease) => {
+                    let revoked = storage::is_lease_revoked(&env, &lease);
+                    crate::types::LeaseStatusEntry {
+                        lease_id,
+                        status: Some(LeaseStatus::of(&lease, now, revoked)),
+                        remaining_calls: remaining_calls_for(&lease, now),
+                        settlement_state: storage::peek_settlement(&env, lease_id)
+                            .map(|settlement| settlement.state),
+                    }
+                }
+                Err(Error::LeaseNotFound) => crate::types::LeaseStatusEntry {
+                    lease_id,
+                    status: None,
+                    remaining_calls: 0,
+                    settlement_state: None,
+                },
+                Err(error) => return Err(error),
+            };
+            entries.push_back(entry);
+        }
+        Ok(entries)
+    }
+
+    /// Read the pending early-cancellation request for a lease.
+    ///
+    /// Returns `None` when no request is pending: the consumer never asked,
+    /// withdrew it, the provider rejected or approved it, or the lease changed
+    /// hands. An unknown lease returns `LeaseNotFound`.
+    ///
+    /// Pure read: unlike the settlement lookup it extends no TTL.
+    pub fn get_cancel_request(
+        env: Env,
+        lease_id: u64,
+    ) -> Result<Option<crate::types::CancelRequest>, Error> {
+        storage::get_lease(&env, lease_id)?;
+        Ok(storage::peek_cancel_request(&env, lease_id))
+    }
+
     /// Lifetime settlement totals for a service: leases settled, calls billed
     /// and tokens paid out.
     ///

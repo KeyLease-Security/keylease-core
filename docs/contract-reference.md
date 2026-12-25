@@ -865,7 +865,7 @@ active flag, or transfer a lease deposit.
 | Lease requests and records allowed | `cancel_lease_transfer`, `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `settle_lease`, `settle_lease_attested`, `settle_lease_threshold_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
 | Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease`, `revoke_expired_leases` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
 | Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
-| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_protocol_constants`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `preview_settlement`, `preview_early_cancel`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
+| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_protocol_constants`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `preview_settlement`, `preview_early_cancel`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases`, `lease_statuses`, `get_cancel_request` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
 
 All unblocked entry points still enforce their ordinary authorization,
 preconditions, schema checks, and errors. In particular, the admin can still
@@ -1990,6 +1990,8 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `preview_early_cancel` | `(env, lease_id: u64, verified_calls: u32) -> Result<EarlyCancelPreview, Error>` | the payout and refund `approve_early_cancel` would release |
 | `lease_status` | `(env, lease_id: u64) -> Result<LeaseStatus, Error>` | derived status at current ledger time |
 | `remaining_calls` | `(env, lease_id: u64) -> Result<u32, Error>` | calls left; `0` once settled **or** expired |
+| `lease_statuses` | `(env, lease_ids: Vec<u64>) -> Result<Vec<LeaseStatusEntry>, Error>` | one entry per id: status, remaining calls and settlement state; unknown ids reported per entry; empty or over `MAX_PAGE_SIZE` ids is `InvalidLimit` |
+| `get_cancel_request` | `(env, lease_id: u64) -> Result<Option<CancelRequest>, Error>` | the pending early-cancellation request, else `None`; unknown lease is `LeaseNotFound` |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; `0` once settled |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; stays at `locked_deposit` while a settlement is pending or challenged; `0` once finalized or revoked |
 | `get_settlement` | `(env, lease_id: u64) -> Result<Settlement, Error>` | the `Settlement`, else `SettlementNotFound` |
@@ -2045,6 +2047,8 @@ Start both views at zero with a limit from 1 to 100. Stop only at `done`.
 | `preview_early_cancel` | `Lease(u64)`, `Service(u64)` | no |
 | `lease_status` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
 | `remaining_calls` | `Lease(u64)` | no |
+| `lease_statuses` | `Lease(u64)`, `LeaseRevoked(u64)` and `Settlement(u64)`, per id | no |
+| `get_cancel_request` | `Lease(u64)`, `CancelRequest(u64)` | no |
 | `locked_balance` | `Lease(u64)`, and `Settlement(u64)` plus `SettlementFee(u64)` when settled | no |
 | `get_settlement` | `Settlement(u64)`, `SettlementFee(u64)` | **yes** (settlement and fee entries) |
 | `is_paused` | `Paused` (instance) | no |
@@ -2103,6 +2107,19 @@ the individual status view. The locked balance matches the existing view
 (net payout plus refund for an unfinalized settlement, excluding the separate
 fee); zero after finalization or revocation. The bundle makes no writes,
 requires no authorization, and extends neither the lease nor any related TTL.
+
+`lease_statuses` takes a list of lease ids and returns one `LeaseStatusEntry`
+per id, in request order: `status` (`None` when no lease has that id),
+`remaining_calls` (`0` for an unknown id) and `settlement_state` (`Pending`,
+`Challenged` or `Finalized`, or `None` when nothing was proposed). An unknown
+id is reported in its own entry and does not fail the batch. An empty list, or
+one longer than `MAX_PAGE_SIZE`, returns `InvalidLimit`, the error
+`get_leases` uses. It makes no writes and extends no TTL.
+
+`get_cancel_request` returns the pending early-cancellation request for a
+lease as `Option<CancelRequest>`. It is `None` once the request is withdrawn,
+rejected or approved, or when the lease changes hands, and an unknown lease
+returns `LeaseNotFound`. It never extends the request's TTL.
 
 ### Paging the catalogue
 

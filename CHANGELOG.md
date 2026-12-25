@@ -20,7 +20,11 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
 
 ### Added
 
-- `total_locked` view and an on-chain escrow counter kept in step with every
+- `get_cancel_request` view returning the pending early-cancellation request
+  for a lease without extending its TTL (#223).
+- `lease_statuses` view: one bounded read of status, remaining calls and
+  settlement state for up to `MAX_PAGE_SIZE` leases, reporting unknown ids per
+  entry instead of failing the batch (#236).- `total_locked` view and an on-chain escrow counter kept in step with every
   money path (#215).
 - Admin-only `set_escrow_cap` / `get_escrow_cap` with the `escrow_cap_set`
   event and the `EscrowCapExceeded` (65) and `InvalidEscrowCap` (66) errors
