@@ -27,7 +27,7 @@
 //! | `settle_lease`, `revoke_expired_lease` | — | — | extend (save) |
 //! | [`crate::KeyLeaseRegistry::bump_service`], [`crate::KeyLeaseRegistry::bump_services`] | — | extend | — |
 //! | [`crate::KeyLeaseRegistry::bump_lease`] | — | — | extend |
-//! | `get_pending_admin`, `get_service`, `get_lease`, `lease_status`, `remaining_calls`, `locked_balance`, `services_for_provider` | — | — | — |
+//! | `get_pending_admin`, `get_service`, `get_lease`, `lease_status`, `remaining_calls`, `locked_balance`, `services_for_provider`, `leases_for_provider` | — | — | — |
 //! | [`crate::KeyLeaseRegistry::get_services`], [`crate::KeyLeaseRegistry::get_leases`] | — | — | — |
 //!
 //! The last row is the read-only surface: it never extends anything, so a
@@ -40,6 +40,10 @@
 //! rather than the lease one: [`save_service`] extends it beside the record it
 //! indexes, so any write to any of a provider's services keeps that provider's
 //! catalogue alive, and no read extends it.
+//!
+//! `ProviderLeases(address)` follows the lease rule: [`save_lease`] extends it
+//! when a lease is created or rewritten, and [`crate::KeyLeaseRegistry::leases_for_provider`]
+//! never extends it while paging.
 //!
 //! # Schema version
 //!
@@ -64,7 +68,7 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)`, `TotalLocked`, `EscrowCap` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)`, `TotalLocked`, `EscrowCap`, `PendingProtocolFee`, `ServiceOpenLeaseLimit(u64)`, `ConsumerOpenLeases(u64, Address)`, `ProviderLeases(Address)` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
@@ -80,8 +84,9 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 use crate::errors::Error;
 use crate::types::{
     AttestorSet, CancelRequest, ConsumerLeasePage, Lease, LeasePage, PendingAdminTransfer,
-    PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade, ProviderServicePage, Service,
-    ServiceLimits, ServicePage, ServiceStats, Settlement, SettlementFee,
+    PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade, ProviderLeasePage,
+    ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats, Settlement,
+    SettlementFee,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -223,6 +228,9 @@ pub enum DataKey {
     ServiceOpenLeaseLimit(u64),
     /// Unsettled lease count for a consumer and service.
     ConsumerOpenLeases(u64, Address),
+    /// Ascending lease-id index for each service provider, lazily filtered for open leases.
+    /// Appended so existing storage-key discriminants remain stable.
+    ProviderLeases(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -982,10 +990,36 @@ pub fn save_lease(env: &Env, lease: &Lease) {
         lease_ttl_extend(env, lease),
     );
     index_consumer_lease(env, lease);
+    index_provider_lease(env, lease);
 }
 
 fn index_consumer_lease(env: &Env, lease: &Lease) {
     let key = DataKey::ConsumerLeases(lease.consumer.clone());
+    let mut ids: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+    if !ids.contains(lease.lease_id) {
+        ids.push_back(lease.lease_id);
+        env.storage().persistent().set(&key, &ids);
+    }
+    let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+}
+
+/// Append a lease to the index of the service's provider.
+fn index_provider_lease(env: &Env, lease: &Lease) {
+    let Some(service) = env
+        .storage()
+        .persistent()
+        .get::<DataKey, Service>(&DataKey::Service(lease.service_id))
+    else {
+        return;
+    };
+    let key = DataKey::ProviderLeases(service.provider);
     let mut ids: Vec<u64> = env
         .storage()
         .persistent()
@@ -1034,6 +1068,52 @@ pub fn get_consumer_leases(
         }
     }
     Ok(ConsumerLeasePage {
+        lease_ids,
+        next: cursor,
+        done: cursor >= total,
+    })
+}
+
+/// Return open lease ids for `provider` without extending any TTL.
+pub fn get_provider_leases(
+    env: &Env,
+    provider: &Address,
+    after: u32,
+    limit: u32,
+) -> Result<ProviderLeasePage, Error> {
+    let key = DataKey::ProviderLeases(provider.clone());
+    let Some(ids) = env.storage().persistent().get::<_, Vec<u64>>(&key) else {
+        return Ok(ProviderLeasePage {
+            lease_ids: Vec::new(env),
+            next: 0,
+            done: true,
+        });
+    };
+
+    let total = ids.len();
+    let mut cursor = after.min(total);
+    let mut lease_ids = Vec::new(env);
+    let mut consumed = 0u32;
+    while consumed < limit {
+        let Some(lease_id) = ids.get(cursor) else {
+            break;
+        };
+        cursor += 1;
+        consumed += 1;
+        let Some(lease) = get_lease(env, lease_id).ok() else {
+            continue;
+        };
+        let service_matches = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Service>(&DataKey::Service(lease.service_id))
+            .is_some_and(|service| service.provider == *provider);
+        if service_matches && !lease.settled {
+            lease_ids.push_back(lease_id);
+        }
+    }
+
+    Ok(ProviderLeasePage {
         lease_ids,
         next: cursor,
         done: cursor >= total,
