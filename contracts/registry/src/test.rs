@@ -2663,6 +2663,100 @@ fn test_leases_for_consumer_does_not_extend_index_ttl() {
     assert_eq!(persistent_ttl(&env, &ctx.registry_id(), &index_key), before);
 }
 
+#[test]
+fn test_leases_for_provider_indexes_multiple_services_and_filters_other_providers() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let second_service = register_default_service(&env, &ctx);
+    let other = Address::generate(&env);
+    let other_service = ctx
+        .registry
+        .register_service(&other, &RATE, &endpoint_hash(&env));
+
+    let first = ctx
+        .registry
+        .create_lease(&ctx.consumer, &second_service, &1, &3_600);
+    let foreign = ctx
+        .registry
+        .create_lease(&ctx.consumer, &other_service, &1, &3_600);
+    let second = ctx
+        .registry
+        .create_lease(&ctx.consumer, &second_service, &1, &3_600);
+
+    let page = ctx.registry.leases_for_provider(&ctx.provider, &0, &10);
+    assert_eq!(page.lease_ids, Vec::from_slice(&env, &[first, second]));
+    assert_eq!(page.next, 2);
+    assert!(page.done);
+
+    let foreign_page = ctx.registry.leases_for_provider(&other, &0, &10);
+    assert_eq!(foreign_page.lease_ids, Vec::from_slice(&env, &[foreign]));
+}
+
+#[test]
+fn test_leases_for_provider_pages_and_skips_settled_entries() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let first_service = register_default_service(&env, &ctx);
+    let second_service = register_default_service(&env, &ctx);
+    let first = ctx
+        .registry
+        .create_lease(&ctx.consumer, &first_service, &1, &3_600);
+    let settled = ctx
+        .registry
+        .create_lease(&ctx.consumer, &second_service, &1, &3_600);
+    let third = ctx
+        .registry
+        .create_lease(&ctx.consumer, &first_service, &1, &3_600);
+
+    env.as_contract(&ctx.registry_id(), || {
+        let mut lease = crate::storage::get_lease(&env, settled).unwrap();
+        lease.settled = true;
+        crate::storage::save_lease(&env, &lease);
+    });
+
+    let first_page = ctx.registry.leases_for_provider(&ctx.provider, &0, &1);
+    assert_eq!(first_page.lease_ids, Vec::from_slice(&env, &[first]));
+    assert_eq!(first_page.next, 1);
+    assert!(!first_page.done);
+
+    let last_page = ctx
+        .registry
+        .leases_for_provider(&ctx.provider, &first_page.next, &2);
+    assert_eq!(last_page.lease_ids, Vec::from_slice(&env, &[third]));
+    assert_eq!(last_page.next, 3);
+    assert!(last_page.done);
+}
+
+#[test]
+fn test_leases_for_provider_bounds_page_size_and_does_not_extend_index_ttl() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+
+    assert_eq!(
+        ctx.registry.try_leases_for_provider(&ctx.provider, &0, &0),
+        Err(Ok(Error::InvalidLimit))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_leases_for_provider(&ctx.provider, &0, &(MAX_PAGE_SIZE + 1)),
+        Err(Ok(Error::InvalidLimit))
+    );
+
+    let index_key = DataKey::ProviderLeases(ctx.provider.clone());
+    let now = env.ledger().sequence();
+    env.ledger()
+        .set_sequence_number(now + LEDGERS_PAST_BUMP_THRESHOLD);
+    let before = persistent_ttl(&env, &ctx.registry_id(), &index_key);
+    assert!(before < LEDGER_BUMP_THRESHOLD);
+
+    ctx.registry
+        .leases_for_provider(&ctx.provider, &0, &MAX_PAGE_SIZE);
+    assert_eq!(persistent_ttl(&env, &ctx.registry_id(), &index_key), before);
+}
+
 // ---------------------------------------------------------------------------
 // Settlement
 // ---------------------------------------------------------------------------

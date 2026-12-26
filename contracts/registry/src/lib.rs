@@ -128,9 +128,9 @@ pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
     ConsumerLeasePage, EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
     PendingAdminTransfer, PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade,
-    ProtocolConstants, ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats,
-    Settlement, SettlementFee, SettlementPreview, SettlementState, ThresholdUsageAttestation,
-    UsageAttestation,
+    ProtocolConstants, ProviderLeasePage, ProviderServicePage, Service, ServiceLimits, ServicePage,
+    ServiceStats, Settlement, SettlementFee, SettlementPreview, SettlementState,
+    ThresholdUsageAttestation, UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -2660,6 +2660,25 @@ impl KeyLeaseRegistry {
             return Err(Error::InvalidLimit);
         }
         storage::get_consumer_leases(&env, &consumer, after, limit)
+    }
+
+    /// List open lease ids against `provider`'s services, in ascending creation
+    /// order, one bounded page at a time. `next` counts index entries consumed,
+    /// including settled or stale entries that are omitted from the result.
+    ///
+    /// The service record remains the authority for provider ownership, so a
+    /// stale derived index entry cannot expose a lease belonging to another
+    /// provider. This is a pure read and extends neither the index nor leases.
+    pub fn leases_for_provider(
+        env: Env,
+        provider: Address,
+        after: u32,
+        limit: u32,
+    ) -> Result<ProviderLeasePage, Error> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        storage::get_provider_leases(&env, &provider, after, limit)
     }
 
     /// Fetch a lease. Pure read: never extends a TTL.
