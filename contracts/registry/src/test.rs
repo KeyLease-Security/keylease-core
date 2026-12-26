@@ -3787,6 +3787,46 @@ fn test_lease_status_transitions() {
 }
 
 #[test]
+fn test_is_lease_settleable_covers_expiry_boundary_consumption_and_final_states() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+    env.ledger().set_timestamp(1_099);
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+    env.ledger().set_timestamp(1_100);
+    assert!(ctx.registry.is_lease_settleable(&lease_id));
+
+    let consumed_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let mut consumed = ctx.registry.get_lease(&consumed_id);
+    consumed.used_calls = consumed.allocated_calls;
+    env.as_contract(&ctx.registry_id(), || storage::save_lease(&env, &consumed));
+    assert!(ctx.registry.is_lease_settleable(&consumed_id));
+
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &0);
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+
+    let revoked_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    env.ledger().set_timestamp(1_200 + GRACE);
+    ctx.registry
+        .revoke_expired_lease(&ctx.consumer, &revoked_id);
+    assert!(!ctx.registry.is_lease_settleable(&revoked_id));
+    assert_eq!(
+        ctx.registry.try_is_lease_settleable(&999),
+        Err(Ok(Error::LeaseNotFound))
+    );
+}
+
+#[test]
 fn test_lease_status_discriminants_are_stable() {
     let env = Env::default();
     use soroban_sdk::{IntoVal, TryFromVal, Val};
@@ -5644,9 +5684,10 @@ fn test_lease_reads_never_extend_ttl() {
     // One lease per view, each read at the exact moment its own entry is due for
     // an extension. `lease_ttl_extend` is the policy that sized the entry, so
     // recomputing it here is what tells us when the bump would have fired.
-    let views: [&str; 4] = [
+    let views: [&str; 5] = [
         "get_lease",
         "lease_status",
+        "is_lease_settleable",
         "remaining_calls",
         "locked_balance",
     ];
@@ -5663,6 +5704,9 @@ fn test_lease_reads_never_extend_ttl() {
             }
             "lease_status" => {
                 ctx.registry.lease_status(&lease_id);
+            }
+            "is_lease_settleable" => {
+                ctx.registry.is_lease_settleable(&lease_id);
             }
             "remaining_calls" => {
                 ctx.registry.remaining_calls(&lease_id);

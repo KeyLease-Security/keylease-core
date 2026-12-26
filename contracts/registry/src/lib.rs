@@ -2836,6 +2836,20 @@ impl KeyLeaseRegistry {
         Ok(LeaseStatus::of(&lease, env.ledger().timestamp(), revoked))
     }
 
+    /// Return whether a lease can be settled at the current ledger time.
+    ///
+    /// A lease is settleable when it is still unsettled and either its expiry
+    /// timestamp has been reached or all allocated calls have been consumed.
+    /// Expiry is inclusive (`now >= expires_at`), matching `settle_lease`'s
+    /// exact boundary. Revoked leases are settled leases and therefore return
+    /// `false`. This is a pure read and never extends any TTL.
+    pub fn is_lease_settleable(env: Env, lease_id: u64) -> Result<bool, Error> {
+        let lease = storage::get_lease(&env, lease_id)?;
+        Ok(!lease.settled
+            && (env.ledger().timestamp() >= lease.expires_at
+                || lease.used_calls == lease.allocated_calls))
+    }
+
     /// Lifetime settlement totals for a service: leases settled, calls billed
     /// and tokens paid out.
     ///
