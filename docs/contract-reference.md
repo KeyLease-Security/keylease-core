@@ -500,6 +500,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `preview_settlement` | `(lease_id: u64, verified_calls: u32) -> Result<SettlementPreview, Error>` | Predict the split `KeyLeaseRegistry::settle_lease` would propose, without auth and without proposing anything. |
 | `preview_early_cancel` | `(lease_id: u64, verified_calls: u32) -> Result<EarlyCancelPreview, Error>` | Predict the split `KeyLeaseRegistry::approve_early_cancel` would release, without auth and without cancelling anything. |
 | `lease_status` | `(lease_id: u64) -> Result<LeaseStatus, Error>` | Derive the lifecycle status of a lease at the current ledger time. |
+| `is_lease_settleable` | `(lease_id: u64) -> Result<bool, Error>` | Whether an unsettled lease is expired or fully consumed at the current ledger time. Pure read; expiry is inclusive. |
 | `service_stats` | `(service_id: u64) -> Result<ServiceStats, Error>` | Lifetime settlement totals for a service: leases settled, calls billed and tokens paid out. |
 | `remaining_calls` | `(lease_id: u64) -> Result<u32, Error>` | Number of calls still available on a lease (zero once settled/expired). |
 | `locked_balance` | `(lease_id: u64) -> Result<i128, Error>` | Escrow balance owed to a lease, in token stroops, at the current ledger time. |

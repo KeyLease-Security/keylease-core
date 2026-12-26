@@ -455,7 +455,7 @@
   },
   {
     "function_v0": {
-      "doc": "Update the rate_per_call and/or endpoint_hash for a service.\nOnly the owning provider may call this.\n\nExisting leases keep their original rate — `locked_deposit` is escrowed\nat the old rate and is not altered. Only *new* leases will use the\nupdated rate.\n\nCombined update for both `rate_per_call` and `endpoint_hash`.\nPrefer [`KeyLeaseRegistry::set_service_rate`] or\n[`KeyLeaseRegistry::set_service_endpoint`] when changing only one field.\n\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\nso an update cannot publish a price the listing path would have refused.\nAn all-zero `endpoint_hash` is rejected with `Error::InvalidEndpointHash`,\nmatching the registration path; the check runs before any write or event.",
+      "doc": "Update the rate_per_call and/or endpoint_hash for a service.\\nOnly the owning provider may call this.\\n\\nExisting leases keep their original rate \\xe2\\x80\\x94 `locked_deposit` is escrowed\\nat the old rate and is not altered. Only *new* leases will use the\\nupdated rate.\\n\\nCombined update for both `rate_per_call` and `endpoint_hash`.\\nPrefer [`KeyLeaseRegistry::set_service_rate`] or\\n[`KeyLeaseRegistry::set_service_endpoint`] when changing only one field.\\n\\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\\nso an update cannot publish a price the listing path would have refused.\\nAn all-zero `endpoint_hash` is rejected with `Error::InvalidEndpointHash`,\\nmatching the registration path; the check runs before any write or event.",
       "name": "update_service",
       "inputs": [
         {
@@ -1814,6 +1814,27 @@
                 "name": "LeaseStatus"
               }
             },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Return whether a lease can be settled at the current ledger time.\\n\\nA lease is settleable when it is still unsettled and either its expiry\\ntimestamp has been reached or all allocated calls have been consumed.\\nExpiry is inclusive (`now >= expires_at`), matching `settle_lease`'s\\nexact boundary. Revoked leases are settled leases and therefore return\\n`false`. This is a pure read and never extends any TTL.",
+      "name": "is_lease_settleable",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "bool",
             "error_type": "error"
           }
         }
