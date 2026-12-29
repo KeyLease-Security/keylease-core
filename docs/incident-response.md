@@ -34,15 +34,18 @@ command into a testnet incident or vice versa.
      --network "$NETWORK" --send=yes -- pause --admin "$ADMIN"
    ```
 
-3. Read `is_paused` and require `true` before declaring the registry paused:
+3. Read `get_pause_state` and require `paused` to be `true` before declaring
+   the registry paused. `paused_at` is the ledger timestamp at which the pause
+   began; `is_paused` still returns the same boolean:
 
    ```bash
    stellar contract invoke --id "$REGISTRY" --source-account "$ADMIN" \
-     --network "$NETWORK" -- is_paused
+     --network "$NETWORK" -- get_pause_state
    ```
 
-4. Record the transaction hash, confirmation ledger and observed `is_paused`
-   result. Tell providers and consumers to stop initiating new leases.
+4. Record the transaction hash, confirmation ledger and observed
+   `get_pause_state` result, including `paused_at`. Tell providers and
+   consumers to stop initiating new leases.
 
 ## What the pause does
 
@@ -70,11 +73,12 @@ stellar contract invoke --id "$REGISTRY" --source-account "$ADMIN" \
   --network "$NETWORK" --send=yes -- unpause --admin "$ADMIN"
 ```
 
-Read `is_paused` again and require `false`:
+Read `get_pause_state` again and require `paused` to be `false` and `paused_at`
+to be empty:
 
 ```bash
 stellar contract invoke --id "$REGISTRY" --source-account "$ADMIN" \
-  --network "$NETWORK" -- is_paused
+  --network "$NETWORK" -- get_pause_state
 ```
 
 Record the resume transaction and confirmation ledger, notify operators, and

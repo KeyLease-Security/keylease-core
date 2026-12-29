@@ -68,7 +68,7 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)`, `TotalLocked`, `EscrowCap`, `PendingProtocolFee`, `ServiceOpenLeaseLimit(u64)`, `ConsumerOpenLeases(u64, Address)`, `ProviderLeases(Address)` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)`, `TotalLocked`, `EscrowCap`, `PendingProtocolFee`, `ServiceOpenLeaseLimit(u64)`, `ConsumerOpenLeases(u64, Address)`, `ProviderLeases(Address)`, `PausedAt` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
@@ -231,6 +231,10 @@ pub enum DataKey {
     /// Ascending lease-id index for each service provider, lazily filtered for open leases.
     /// Appended so existing storage-key discriminants remain stable.
     ProviderLeases(Address),
+    /// Ledger timestamp at which the current emergency pause began
+    /// (instance storage). Appended; an absent key means the pause start is
+    /// unknown, for example on a registry paused before timestamps were stored.
+    PausedAt,
 }
 
 // ---------------------------------------------------------------------------
@@ -430,6 +434,24 @@ pub fn is_paused(env: &Env) -> bool {
 /// Set or clear the emergency pause flag in instance storage.
 pub fn set_paused(env: &Env, paused: bool) {
     env.storage().instance().set(&DataKey::Paused, &paused);
+}
+
+/// Ledger timestamp at which the current emergency pause began, when recorded.
+///
+/// Absent when unpaused, and also on a registry that was paused before pause
+/// timestamps were stored. Pure read: never extends a TTL.
+pub fn paused_at(env: &Env) -> Option<u64> {
+    env.storage().instance().get(&DataKey::PausedAt)
+}
+
+/// Record the ledger timestamp at which the current emergency pause began.
+pub fn set_paused_at(env: &Env, paused_at: u64) {
+    env.storage().instance().set(&DataKey::PausedAt, &paused_at);
+}
+
+/// Clear the recorded pause timestamp. A no-op when no timestamp is stored.
+pub fn clear_paused_at(env: &Env) {
+    env.storage().instance().remove(&DataKey::PausedAt);
 }
 
 /// Store a pending upgrade, replacing any previous proposal.

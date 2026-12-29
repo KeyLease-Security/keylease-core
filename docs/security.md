@@ -129,6 +129,12 @@ read-only views, and `bump_service` / `bump_lease` also remain usable. Those
 operations do not unpause the registry; only the admin's `unpause` call clears
 the flag.
 
+`pause` records the ledger timestamp at which the current pause began in the
+instance key `PausedAt`, and `unpause` removes it. The read-only
+`get_pause_state` view reports both `paused` and `paused_at` without extending
+any TTL or writing storage. A registry paused by an older Wasm has no
+`PausedAt` entry and reports `paused_at: None` rather than a fabricated time.
+
 ## Invariants
 
 Asserted in `contracts/registry/src/test.rs`. The

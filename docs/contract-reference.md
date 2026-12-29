@@ -500,12 +500,13 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `preview_settlement` | `(lease_id: u64, verified_calls: u32) -> Result<SettlementPreview, Error>` | Predict the split `KeyLeaseRegistry::settle_lease` would propose, without auth and without proposing anything. |
 | `preview_early_cancel` | `(lease_id: u64, verified_calls: u32) -> Result<EarlyCancelPreview, Error>` | Predict the split `KeyLeaseRegistry::approve_early_cancel` would release, without auth and without cancelling anything. |
 | `lease_status` | `(lease_id: u64) -> Result<LeaseStatus, Error>` | Derive the lifecycle status of a lease at the current ledger time. |
-| `is_lease_settleable` | `(lease_id: u64) -> Result<bool, Error>` | Whether an unsettled lease is expired or fully consumed at the current ledger time. Pure read; expiry is inclusive. |
+| `is_lease_settleable` | `(lease_id: u64) -> Result<bool, Error>` | Return whether a lease can be settled at the current ledger time. |
 | `service_stats` | `(service_id: u64) -> Result<ServiceStats, Error>` | Lifetime settlement totals for a service: leases settled, calls billed and tokens paid out. |
 | `remaining_calls` | `(lease_id: u64) -> Result<u32, Error>` | Number of calls still available on a lease (zero once settled/expired). |
 | `locked_balance` | `(lease_id: u64) -> Result<i128, Error>` | Escrow balance owed to a lease, in token stroops, at the current ledger time. |
 | `get_settlement` | `(lease_id: u64) -> Result<Settlement, Error>` | Fetch the settlement proposed for a lease. |
 | `is_paused` | `() -> bool` | Return whether the registry is currently paused. |
+| `get_pause_state` | `() -> PauseState` | Return the current emergency pause state and when the pause began. |
 | `get_services` | `(start: u64, limit: u32) -> Result<ServicePage, Error>` | One bounded page of the service catalogue, ascending by id. |
 | `get_leases` | `(start: u64, limit: u32) -> Result<LeasePage, Error>` | One bounded page of the lease record, ascending by id. |
 | `set_usage_delegate` | `(consumer: Address, lease_id: u64, delegate: Option<Address>) -> Result<(), Error>` | Grant service access to one presenter, or pass None to revoke access. |
@@ -840,14 +841,17 @@ pub fn pause(env: Env, admin: Address) -> Result<(), Error>
 Block new commitments during an incident. Admin only.
 
 - **Caller / auth:** `admin`, and `admin` must match the stored admin.
-- **State:** sets `DataKey::Paused = true` in instance storage; extends instance
-  TTL.
+- **State:** sets `DataKey::Paused = true` and records the current ledger
+  timestamp in `DataKey::PausedAt`, both in instance storage; extends instance
+  TTL. A repeated `pause` is a no-op that keeps the original timestamp.
 - **Events:** `emergency_paused { schema_version, admin }`.
 - **Errors:** `NotInitialized`, `Unauthorized`.
 - **Notes:** blocks `register_service`, `set_service_active`, `create_lease` and
   `create_lease_for`. It never blocks `settle_lease` / `finalize_settlement`,
   consumer revocation, or their refunds: escrow must stay releasable. An absent
-  flag means unpaused, so an upgrade needs no migration.
+  flag means unpaused, so an upgrade needs no migration. A registry paused by an
+  older Wasm has no `PausedAt` key and reports `paused_at: None` from
+  `get_pause_state`.
 
 #### Pause coverage for every entry point
 
@@ -866,7 +870,7 @@ active flag, or transfer a lease deposit.
 | Lease requests and records allowed | `cancel_lease_transfer`, `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `settle_lease`, `settle_lease_attested`, `settle_lease_threshold_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
 | Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease`, `revoke_expired_leases` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
 | Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
-| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_protocol_constants`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `preview_settlement`, `preview_early_cancel`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
+| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_protocol_constants`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `preview_settlement`, `preview_early_cancel`, `lease_status`, `is_lease_settleable`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_pause_state`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
 
 All unblocked entry points still enforce their ordinary authorization,
 preconditions, schema checks, and errors. In particular, the admin can still
@@ -883,8 +887,9 @@ pub fn unpause(env: Env, admin: Address) -> Result<(), Error>
 Resume normal operations after an emergency pause. Admin only.
 
 - **Caller / auth:** `admin`, and `admin` must match the stored admin.
-- **State:** sets `DataKey::Paused = false` in instance storage; extends instance
-  TTL. Calling it while already unpaused succeeds and leaves the flag clear.
+- **State:** sets `DataKey::Paused = false` and removes `DataKey::PausedAt` in
+  instance storage; extends instance TTL. Calling it while already unpaused
+  succeeds and leaves the flag clear with no timestamp.
 - **Events:** `emergency_unpaused { schema_version, admin }`.
 - **Errors:** `NotInitialized`, `Unauthorized`.
 
@@ -1990,11 +1995,13 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `preview_settlement` | `(env, lease_id: u64, verified_calls: u32) -> Result<SettlementPreview, Error>` | the earned, fee, payout, refund and `challengeable_until` `settle_lease` would propose |
 | `preview_early_cancel` | `(env, lease_id: u64, verified_calls: u32) -> Result<EarlyCancelPreview, Error>` | the payout and refund `approve_early_cancel` would release |
 | `lease_status` | `(env, lease_id: u64) -> Result<LeaseStatus, Error>` | derived status at current ledger time |
+| `is_lease_settleable` | `(env, lease_id: u64) -> Result<bool, Error>` | `true` when an unsettled lease is expired or fully consumed at the current ledger time; pure read, extends no TTL |
 | `remaining_calls` | `(env, lease_id: u64) -> Result<u32, Error>` | calls left; `0` once settled **or** expired |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; `0` once settled |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; stays at `locked_deposit` while a settlement is pending or challenged; `0` once finalized or revoked |
 | `get_settlement` | `(env, lease_id: u64) -> Result<Settlement, Error>` | the `Settlement`, else `SettlementNotFound` |
 | `is_paused` | `(env) -> bool` | `true` while admin emergency pause blocks new commitments; absent flag reads `false` |
+| `get_pause_state` | `(env) -> PauseState` | `paused` flag and ledger timestamp when the current pause began (`None` when unpaused or unknown on older paused deployments); never extends a TTL |
 | `total_locked` | `(env) -> i128` | total value held in escrow for leases; never extends a TTL |
 | `get_escrow_cap` | `(env) -> (Option<i128>, i128)` | configured escrow cap (`None` when uncapped) and the current `total_locked` |
 | `service_stats` | `(env, service_id: u64) -> Result<ServiceStats, Error>` | cumulative settled leases / calls / payout, else `ServiceNotFound` |
@@ -2045,10 +2052,12 @@ Start both views at zero with a limit from 1 to 100. Stop only at `done`.
 | `preview_settlement` | `Lease(u64)`, `Service(u64)`, protocol fee (instance) | no |
 | `preview_early_cancel` | `Lease(u64)`, `Service(u64)` | no |
 | `lease_status` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
+| `is_lease_settleable` | `Lease(u64)` | no |
 | `remaining_calls` | `Lease(u64)` | no |
 | `locked_balance` | `Lease(u64)`, and `Settlement(u64)` plus `SettlementFee(u64)` when settled | no |
 | `get_settlement` | `Settlement(u64)`, `SettlementFee(u64)` | **yes** (settlement and fee entries) |
 | `is_paused` | `Paused` (instance) | no |
+| `get_pause_state` | `Paused`, `PausedAt` (instance) | no |
 | `service_stats` | `ServiceStats(u64)` (persistent) | no |
 
 `bump_service` and `bump_lease` are the only entry points that extend a TTL on
@@ -2094,6 +2103,16 @@ rejects a settled lease with `LeaseAlreadySettled` (7).
 compiled into the running Wasm as a `ProtocolConstants` struct, so integrators
 read the live values instead of hardcoding numbers from documentation. It
 reads no storage and extends no TTL.
+
+`get_pause_state` returns `PauseState { paused, paused_at }`. `paused_at` is
+the ledger timestamp stored when `pause` moved the registry from unpaused to
+paused; a repeated `pause` keeps the original value and `unpause` clears it. A
+registry paused by an older Wasm before `PausedAt` existed reports
+`paused: true, paused_at: None`; it never invents a start time. `Some(0)` is a
+genuine ledger timestamp and is distinct from `None`. The view reads only the
+instance keys `Paused` and `PausedAt`, and never extends a TTL, writes storage,
+initializes missing keys, or emits events. `is_paused` keeps its boolean
+signature and behavior.
 
 `get_lease_bundle` reads one lease and returns a `LeaseBundle` struct:
 `lease`, `status`, `remaining_calls`, `locked_balance`, and `settlement`.
@@ -2433,6 +2452,7 @@ pub enum DataKey {
     Challenges(u32, u64),      // persistent: bitmap level and prefix, settlement TTL on write
     ServiceLimits(u64),        // persistent: per-service lease limits
     PendingLeaseTransfer(u64), // persistent: proposed two-step lease transfer
+    PausedAt,                  // instance: ledger timestamp when the current pause began (appended)
 }
 ```
 
@@ -2453,9 +2473,10 @@ pays rent to keep either one alive.
 `SettlementFee(id)` follows the same policy as `Settlement(id)`: it is written
 and extended when the split is proposed, and a read of the proposal extends both
 entries, so it stays readable for at least as long as the proposal it belongs
-to. The three instance keys (`Paused`, `ProtocolFeeBps`, `FeeRecipient`) are
-small, admin-controlled, and ride on the instance entry that every admin and
-settlement path extends.
+to. The instance keys (`Paused`, `PausedAt`, `ProtocolFeeBps`, `FeeRecipient`)
+are small, admin-controlled, and ride on the instance entry that every admin
+and settlement path extends. `PausedAt` is written with the pause flag and
+removed on unpause; an absent key on a legacy paused registry reads as `None`.
 
 `#[contracttype]` enums encode as a `SCV_VEC` whose first element is an
 `SCV_SYMBOL` variant name — so `DataKey::Lease(7)` is the wire key

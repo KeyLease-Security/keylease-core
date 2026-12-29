@@ -129,6 +129,20 @@ pub struct PendingProtocolFee {
     pub execute_after: u64,
 }
 
+/// Emergency pause state returned by [`crate::KeyLeaseRegistry::get_pause_state`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseState {
+    /// Whether new commitments are currently blocked by an admin emergency pause.
+    pub paused: bool,
+    /// Ledger timestamp at which the current pause began.
+    ///
+    /// `None` when the registry is unpaused, and also when a registry paused
+    /// before pause timestamps were stored has no recorded start time. `Some(0)`
+    /// is a genuine pause recorded at ledger timestamp zero.
+    pub paused_at: Option<u64>,
+}
+
 /// What [`crate::KeyLeaseRegistry::create_lease`] would lock, computed without
 /// authorization and without moving funds.
 ///

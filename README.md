@@ -114,7 +114,7 @@ keylease-core/
 | `propose_admin(admin, new_admin) -> u64` | `admin` | Start a two-step admin hand-over; returns `expires_at` (now + 7 days). Replaces any pending proposal. Emits `admin_transfer_proposed`. |
 | `cancel_admin_transfer(admin)` | `admin` | Withdraw the pending proposal, expired or not. Emits `admin_transfer_canceled`. |
 | `accept_admin(new_admin)` | `new_admin` | Complete the hand-over before `expires_at`; the previous admin loses every admin right. Emits `admin_transfer_accepted`. |
-| `pause(admin)` / `unpause(admin)` | `admin` | Emergency pause and resume. Paused blocks new registrations and leases; settlements and revocations stay available. Emits `emergency_paused` / `emergency_unpaused`. |
+| `pause(admin)` / `unpause(admin)` | `admin` | Emergency pause and resume. Paused blocks new registrations and leases; settlements and revocations stay available. `pause` records the ledger timestamp at which the pause began and `unpause` clears it. Emits `emergency_paused` / `emergency_unpaused`. |
 | `register_service(provider, rate_per_call, endpoint_hash) -> u64` | `provider` | Publish a leasable service. `rate_per_call` must be positive and at most `MAX_RATE_PER_CALL`. Returns `service_id`. Emits `service_registered`. |
 | `set_service_active(provider, service_id, is_active)` | `provider` | Pause/resume new leases. Emits `service_status_changed`. |
 | `update_service(provider, service_id, rate_per_call, endpoint_hash)` | `provider` (owner) | Update a service's rate and endpoint commitment in place. Rejects non-positive rates and rates above `MAX_RATE_PER_CALL`. Existing leases settle at their original rate. Emits `service_rate_updated`. |
@@ -134,6 +134,7 @@ keylease-core/
 | `preview_settlement(lease_id, verified_calls) -> SettlementPreview` | — | Read-only earned/fee/payout/refund split and challenge deadline `settle_lease` would propose. |
 | `preview_early_cancel(lease_id, verified_calls) -> EarlyCancelPreview` | — | Read-only payout/refund split `approve_early_cancel` would release. |
 | `get_protocol_constants() -> ProtocolConstants` | — | Read-only timing, bound and fee constants compiled into the running Wasm. Never extends a TTL. |
+| `get_pause_state() -> PauseState` | — | Read-only pause flag and ledger timestamp at which the current pause began (`None` when unpaused or unknown on older paused deployments). Never extends a TTL. |
 | `settle_lease(provider, lease_id, verified_calls)` | `provider` | Propose the split: gross earned minus the locked protocol fee to the provider, the rest of the deposit back to the consumer. Opens the 24h challenge window. Emits `lease_settlement_proposed`. |
 | `settle_lease_attested(provider, lease_id, verified_calls, attestation)` | `provider` | Propose a settlement using a signed usage attestation from the service's attestor. Emits `lease_settlement_proposed`. |
 | `settle_lease_threshold_attested(provider, lease_id, verified_calls, attestation)` | `provider` | Propose a settlement for a threshold-attested service using at least `M` distinct valid Ed25519 signatures. |
@@ -146,7 +147,7 @@ keylease-core/
 | `revoke_expired_lease(consumer, lease_id)` | `consumer` | Reclaim the full deposit 24h after expiry. Emits `lease_revoked`. |
 | `bump_service(service_id)` | — | Extend a service entry's TTL to its standard horizon. Permissionless; the caller pays the rent. |
 | `bump_lease(lease_id)` | — | Extend a live lease entry using the lease TTL policy. Permissionless; rejects a settled lease. |
-| `get_admin()`, `get_pending_admin()`, `get_token()`, `get_protocol_fee()`, `get_pending_upgrade()`, `get_service(id)`, `get_service_attestor(id)`, `get_service_attestors(id)`, `get_lease(id)`, `get_settlement(id)`, `is_paused()`, `version()` | — | Read-only views; `get_settlement` may refresh settlement and fee TTLs. |
+| `get_admin()`, `get_pending_admin()`, `get_token()`, `get_protocol_fee()`, `get_pending_upgrade()`, `get_service(id)`, `get_service_attestor(id)`, `get_service_attestors(id)`, `get_lease(id)`, `get_settlement(id)`, `is_paused()`, `get_pause_state()`, `version()` | — | Read-only views; `get_settlement` may refresh settlement and fee TTLs. |
 | `services_for_provider(provider, after, limit) -> ProviderServicePage` | — | One bounded page of a provider's service ids; page with `next` until `done`. Never extends a TTL. |
 | `lease_status(id)`, `remaining_calls(id)`, `locked_balance(id)` | — | Derived lifecycle queries; settled-lease balance reads may refresh settlement TTLs. |
 | `get_lease_bundle(id)` | — | Single read of the lease, status, remaining calls, locked balance and optional settlement. Never extends a TTL. |

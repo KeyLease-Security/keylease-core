@@ -89,6 +89,7 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_locked_balance().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_settlement().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_is_paused().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_pause_state().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_services().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_leases().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_usage_delegate().to_vec(),
@@ -131,6 +132,7 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
     entries.push(
         ScSpecEntry::from_xdr(crate::PendingProtocolFee::spec_xdr(), Limits::none()).unwrap(),
     );
+    entries.push(ScSpecEntry::from_xdr(crate::PauseState::spec_xdr(), Limits::none()).unwrap());
 
     // Events
     let events: Vec<Vec<u8>> = vec![
