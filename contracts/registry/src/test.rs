@@ -2663,6 +2663,100 @@ fn test_leases_for_consumer_does_not_extend_index_ttl() {
     assert_eq!(persistent_ttl(&env, &ctx.registry_id(), &index_key), before);
 }
 
+#[test]
+fn test_leases_for_provider_indexes_multiple_services_and_filters_other_providers() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let second_service = register_default_service(&env, &ctx);
+    let other = Address::generate(&env);
+    let other_service = ctx
+        .registry
+        .register_service(&other, &RATE, &endpoint_hash(&env));
+
+    let first = ctx
+        .registry
+        .create_lease(&ctx.consumer, &second_service, &1, &3_600);
+    let foreign = ctx
+        .registry
+        .create_lease(&ctx.consumer, &other_service, &1, &3_600);
+    let second = ctx
+        .registry
+        .create_lease(&ctx.consumer, &second_service, &1, &3_600);
+
+    let page = ctx.registry.leases_for_provider(&ctx.provider, &0, &10);
+    assert_eq!(page.lease_ids, Vec::from_slice(&env, &[first, second]));
+    assert_eq!(page.next, 2);
+    assert!(page.done);
+
+    let foreign_page = ctx.registry.leases_for_provider(&other, &0, &10);
+    assert_eq!(foreign_page.lease_ids, Vec::from_slice(&env, &[foreign]));
+}
+
+#[test]
+fn test_leases_for_provider_pages_and_skips_settled_entries() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let first_service = register_default_service(&env, &ctx);
+    let second_service = register_default_service(&env, &ctx);
+    let first = ctx
+        .registry
+        .create_lease(&ctx.consumer, &first_service, &1, &3_600);
+    let settled = ctx
+        .registry
+        .create_lease(&ctx.consumer, &second_service, &1, &3_600);
+    let third = ctx
+        .registry
+        .create_lease(&ctx.consumer, &first_service, &1, &3_600);
+
+    env.as_contract(&ctx.registry_id(), || {
+        let mut lease = crate::storage::get_lease(&env, settled).unwrap();
+        lease.settled = true;
+        crate::storage::save_lease(&env, &lease);
+    });
+
+    let first_page = ctx.registry.leases_for_provider(&ctx.provider, &0, &1);
+    assert_eq!(first_page.lease_ids, Vec::from_slice(&env, &[first]));
+    assert_eq!(first_page.next, 1);
+    assert!(!first_page.done);
+
+    let last_page = ctx
+        .registry
+        .leases_for_provider(&ctx.provider, &first_page.next, &2);
+    assert_eq!(last_page.lease_ids, Vec::from_slice(&env, &[third]));
+    assert_eq!(last_page.next, 3);
+    assert!(last_page.done);
+}
+
+#[test]
+fn test_leases_for_provider_bounds_page_size_and_does_not_extend_index_ttl() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+
+    assert_eq!(
+        ctx.registry.try_leases_for_provider(&ctx.provider, &0, &0),
+        Err(Ok(Error::InvalidLimit))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_leases_for_provider(&ctx.provider, &0, &(MAX_PAGE_SIZE + 1)),
+        Err(Ok(Error::InvalidLimit))
+    );
+
+    let index_key = DataKey::ProviderLeases(ctx.provider.clone());
+    let now = env.ledger().sequence();
+    env.ledger()
+        .set_sequence_number(now + LEDGERS_PAST_BUMP_THRESHOLD);
+    let before = persistent_ttl(&env, &ctx.registry_id(), &index_key);
+    assert!(before < LEDGER_BUMP_THRESHOLD);
+
+    ctx.registry
+        .leases_for_provider(&ctx.provider, &0, &MAX_PAGE_SIZE);
+    assert_eq!(persistent_ttl(&env, &ctx.registry_id(), &index_key), before);
+}
+
 // ---------------------------------------------------------------------------
 // Settlement
 // ---------------------------------------------------------------------------
@@ -3690,6 +3784,46 @@ fn test_lease_status_transitions() {
 
     ctx.registry.settle_lease(&ctx.provider, &lease_id, &0);
     assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Settled);
+}
+
+#[test]
+fn test_is_lease_settleable_covers_expiry_boundary_consumption_and_final_states() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+    env.ledger().set_timestamp(1_099);
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+    env.ledger().set_timestamp(1_100);
+    assert!(ctx.registry.is_lease_settleable(&lease_id));
+
+    let consumed_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let mut consumed = ctx.registry.get_lease(&consumed_id);
+    consumed.used_calls = consumed.allocated_calls;
+    env.as_contract(&ctx.registry_id(), || storage::save_lease(&env, &consumed));
+    assert!(ctx.registry.is_lease_settleable(&consumed_id));
+
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &0);
+    assert!(!ctx.registry.is_lease_settleable(&lease_id));
+
+    let revoked_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    env.ledger().set_timestamp(1_200 + GRACE);
+    ctx.registry
+        .revoke_expired_lease(&ctx.consumer, &revoked_id);
+    assert!(!ctx.registry.is_lease_settleable(&revoked_id));
+    assert_eq!(
+        ctx.registry.try_is_lease_settleable(&999),
+        Err(Ok(Error::LeaseNotFound))
+    );
 }
 
 #[test]
@@ -5550,9 +5684,10 @@ fn test_lease_reads_never_extend_ttl() {
     // One lease per view, each read at the exact moment its own entry is due for
     // an extension. `lease_ttl_extend` is the policy that sized the entry, so
     // recomputing it here is what tells us when the bump would have fired.
-    let views: [&str; 4] = [
+    let views: [&str; 5] = [
         "get_lease",
         "lease_status",
+        "is_lease_settleable",
         "remaining_calls",
         "locked_balance",
     ];
@@ -5569,6 +5704,9 @@ fn test_lease_reads_never_extend_ttl() {
             }
             "lease_status" => {
                 ctx.registry.lease_status(&lease_id);
+            }
+            "is_lease_settleable" => {
+                ctx.registry.is_lease_settleable(&lease_id);
             }
             "remaining_calls" => {
                 ctx.registry.remaining_calls(&lease_id);

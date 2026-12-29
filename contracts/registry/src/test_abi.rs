@@ -83,6 +83,7 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_preview_settlement().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_preview_early_cancel().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_lease_status().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_is_lease_settleable().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_service_stats().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_remaining_calls().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_locked_balance().to_vec(),

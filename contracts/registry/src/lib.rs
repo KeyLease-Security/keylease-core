@@ -128,9 +128,9 @@ pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
     ConsumerLeasePage, EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
     PendingAdminTransfer, PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade,
-    ProtocolConstants, ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats,
-    Settlement, SettlementFee, SettlementPreview, SettlementState, ThresholdUsageAttestation,
-    UsageAttestation,
+    ProtocolConstants, ProviderLeasePage, ProviderServicePage, Service, ServiceLimits, ServicePage,
+    ServiceStats, Settlement, SettlementFee, SettlementPreview, SettlementState,
+    ThresholdUsageAttestation, UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -2662,6 +2662,25 @@ impl KeyLeaseRegistry {
         storage::get_consumer_leases(&env, &consumer, after, limit)
     }
 
+    /// List open lease ids against `provider`'s services, in ascending creation
+    /// order, one bounded page at a time. `next` counts index entries consumed,
+    /// including settled or stale entries that are omitted from the result.
+    ///
+    /// The service record remains the authority for provider ownership, so a
+    /// stale derived index entry cannot expose a lease belonging to another
+    /// provider. This is a pure read and extends neither the index nor leases.
+    pub fn leases_for_provider(
+        env: Env,
+        provider: Address,
+        after: u32,
+        limit: u32,
+    ) -> Result<ProviderLeasePage, Error> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        storage::get_provider_leases(&env, &provider, after, limit)
+    }
+
     /// Fetch a lease. Pure read: never extends a TTL.
     ///
     /// Use [`KeyLeaseRegistry::bump_lease`] to keep an entry alive.
@@ -2879,6 +2898,20 @@ impl KeyLeaseRegistry {
     ) -> Result<Option<crate::types::CancelRequest>, Error> {
         storage::get_lease(&env, lease_id)?;
         Ok(storage::peek_cancel_request(&env, lease_id))
+    }
+
+    /// Return whether a lease can be settled at the current ledger time.
+    ///
+    /// A lease is settleable when it is still unsettled and either its expiry
+    /// timestamp has been reached or all allocated calls have been consumed.
+    /// Expiry is inclusive (`now >= expires_at`), matching `settle_lease`'s
+    /// exact boundary. Revoked leases are settled leases and therefore return
+    /// `false`. This is a pure read and never extends any TTL.
+    pub fn is_lease_settleable(env: Env, lease_id: u64) -> Result<bool, Error> {
+        let lease = storage::get_lease(&env, lease_id)?;
+        Ok(!lease.settled
+            && (env.ledger().timestamp() >= lease.expires_at
+                || lease.used_calls == lease.allocated_calls))
     }
 
     /// Lifetime settlement totals for a service: leases settled, calls billed
