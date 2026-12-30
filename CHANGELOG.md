@@ -20,6 +20,12 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
 
 ### Added
 
+- Pause timestamps: `pause` records the current ledger timestamp in the
+  additive instance key `PausedAt`, `unpause` clears it, and the read-only
+  `get_pause_state` view returns `PauseState { paused, paused_at }` without
+  extending TTL. Repeated pauses keep the original timestamp, a pause at ledger
+  timestamp zero is distinct from a missing timestamp, and legacy paused state
+  without a recorded timestamp reports `None` (#214).
 - `total_locked` view and an on-chain escrow counter kept in step with every
   money path (#215).
 - Admin-only `set_escrow_cap` / `get_escrow_cap` with the `escrow_cap_set`

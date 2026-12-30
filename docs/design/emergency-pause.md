@@ -33,7 +33,9 @@ settlements. This violates the core trust model of KeyLease.
    unpause the contract. Unauthorized callers fail with `Error::Unauthorized`.
 4. **Transparent observability:** State transitions between paused and unpaused
    must emit typed Soroban contract events (`EmergencyPaused` and
-   `EmergencyUnpaused`).
+   `EmergencyUnpaused`). The contract also records the ledger timestamp at
+   which the current pause began, so operators can read it without replaying
+   events.
 
 ---
 
@@ -90,6 +92,20 @@ Because `unwrap_or(false)` is used, any contract upgraded from an earlier Wasm
 version where `DataKey::Paused` was not set immediately evaluates to unpaused
 without data migration or re-initialization.
 
+### Pause timestamp
+
+- **Storage Key:** `DataKey::PausedAt`, appended and placed in **instance
+  storage**, so every existing `DataKey` keeps its encoding.
+- **Data Type:** `u64` ledger timestamp, stored only while paused.
+- **Lifecycle:** `pause` stores `env.ledger().timestamp()` when it changes the
+  state from unpaused to paused. A repeated `pause` is still a no-op and keeps
+  the original timestamp. `unpause` removes the key together with clearing the
+  flag, so a later pause records a new timestamp.
+- **Legacy state:** a registry paused by an earlier Wasm has no `PausedAt` key
+  and reports `paused_at: None`; the contract never invents a start time.
+- **Compatibility:** `DataKey::Paused` and `is_paused` are unchanged, and the
+  new key is purely additive, so no schema bump or migration is needed.
+
 ---
 
 ## 5. Event Schema
@@ -137,6 +153,12 @@ existing discriminant is renumbered.
 ## 7. Public ABI Additions
 
 ```rust
+#[contracttype]
+pub struct PauseState {
+    pub paused: bool,
+    pub paused_at: Option<u64>,
+}
+
 impl KeyLeaseRegistry {
     /// Pause new service registrations and lease creations. Admin only.
     pub fn pause(env: Env, admin: Address) -> Result<(), Error>;
@@ -146,5 +168,14 @@ impl KeyLeaseRegistry {
 
     /// Query whether the contract is currently paused.
     pub fn is_paused(env: Env) -> bool;
+
+    /// Return the paused flag and the ledger timestamp at which the current
+    /// pause began. Pure read: extends no TTL.
+    pub fn get_pause_state(env: Env) -> PauseState;
 }
 ```
+
+`get_pause_state` returns `Some(0)` for a genuine pause recorded at ledger
+timestamp zero, and `None` only when unpaused or when a legacy paused registry
+has no recorded start time. It reads only `Paused` and `PausedAt`, writes no
+storage, initializes no keys and emits no events.

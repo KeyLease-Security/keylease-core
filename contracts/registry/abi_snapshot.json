@@ -22,7 +22,7 @@
   },
   {
     "function_v0": {
-      "doc": "Trigger an emergency pause. Admin only.\\n\\nBlocks new service registrations and lease creations (including the\\ndelegated `create_lease_for` path). It deliberately does **not** block\\n[`KeyLeaseRegistry::settle_lease`] or\\n[`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay\\nreleasable during an incident.\\n\\nIdempotent: calling `pause` on an already-paused registry returns\\n`Ok(())` without writing storage or emitting a second event.",
+      "doc": "Trigger an emergency pause. Admin only.\\n\\nBlocks new service registrations and lease creations (including the\\ndelegated `create_lease_for` path). It deliberately does **not** block\\n[`KeyLeaseRegistry::settle_lease`] or\\n[`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay\\nreleasable during an incident.\\n\\nRecords the current ledger timestamp as the pause start, readable from\\n[`KeyLeaseRegistry::get_pause_state`].\\n\\nIdempotent: calling `pause` on an already-paused registry returns\\n`Ok(())` without writing storage or emitting a second event, so the\\noriginal pause timestamp is preserved.",
       "name": "pause",
       "inputs": [
         {
@@ -43,7 +43,7 @@
   },
   {
     "function_v0": {
-      "doc": "Resume normal operations after an emergency pause. Admin only.\\n\\nIdempotent: calling `unpause` on an unpaused registry returns `Ok(())`\\nwithout writing storage or emitting a second event.",
+      "doc": "Resume normal operations after an emergency pause. Admin only.\\n\\nClears the recorded pause timestamp along with the flag.\\n\\nIdempotent: calling `unpause` on an unpaused registry returns `Ok(())`\\nwithout writing storage or emitting a second event.",
       "name": "unpause",
       "inputs": [
         {
@@ -1945,6 +1945,20 @@
   },
   {
     "function_v0": {
+      "doc": "Return the current emergency pause state and when the pause began.\\n\\n`paused_at` is the ledger timestamp recorded when the registry entered\\nits current pause. It is `None` while unpaused, and also when a registry\\npaused before pause timestamps were stored has no recorded start time;\\na missing timestamp is never replaced with the current time.\\n\\nPure read: extends no TTL, writes no storage, and emits no events.",
+      "name": "get_pause_state",
+      "inputs": [],
+      "outputs": [
+        {
+          "udt": {
+            "name": "PauseState"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "One bounded page of the service catalogue, ascending by id.\\n\\nThis exists so a dashboard or indexer does not have to replay the whole\\nevent history to learn what is registered. `start` is the first id to\\nread (ids begin at 1, so `start` of 0 reads from the beginning) and\\n`limit` is at most [`MAX_PAGE_SIZE`]. Pass `next_start` back as `start`\\nuntil `done` is `true`.\\n\\n`done`, not the page length, is the end of the catalogue: ids whose\\nentry has been evicted are skipped, so a short page with `done == false`\\njust means the walk passed entries that are no longer on the ledger.\\n[`KeyLeaseRegistry::service_count`] still counts them.\\n\\nPure read: extends no TTL, including the entries it walks over.",
       "name": "get_services",
       "inputs": [
@@ -2763,6 +2777,29 @@
           "type_": {
             "option": {
               "value_type": "address"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
+      "doc": "Emergency pause state returned by [`crate::KeyLeaseRegistry::get_pause_state`].",
+      "lib": "",
+      "name": "PauseState",
+      "fields": [
+        {
+          "doc": "Whether new commitments are currently blocked by an admin emergency pause.",
+          "name": "paused",
+          "type_": "bool"
+        },
+        {
+          "doc": "Ledger timestamp at which the current pause began.\\n\\n`None` when the registry is unpaused, and also when a registry paused\\nbefore pause timestamps were stored has no recorded start time. `Some(0)`\\nis a genuine pause recorded at ledger timestamp zero.",
+          "name": "paused_at",
+          "type_": {
+            "option": {
+              "value_type": "u64"
             }
           }
         }

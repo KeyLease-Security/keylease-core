@@ -30,7 +30,7 @@ use crate::storage::{
 use crate::test_ed25519;
 use crate::test_wasm::UPGRADE_TEST_WASM;
 use crate::types::{
-    AttestorSet, AttestorSignature, Service, ServiceStats, ThresholdUsageAttestation,
+    AttestorSet, AttestorSignature, PauseState, Service, ServiceStats, ThresholdUsageAttestation,
     UsageAttestation,
 };
 use crate::MAX_ATTESTATION_VALIDITY_SECS;
@@ -13326,6 +13326,297 @@ fn test_update_service_accepts_a_single_nonzero_endpoint_hash_byte() {
     let service = ctx.registry.get_service(&service_id);
     assert_eq!(service.endpoint_hash, hash);
     assert_eq!(service.rate_per_call, RATE * 2);
+}
+
+// ---------------------------------------------------------------------------
+// #214 pause timestamp and pause-state view
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pause_state_defaults_to_unpaused_without_timestamp() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+    assert!(!ctx.registry.is_paused());
+}
+
+#[test]
+fn test_pause_records_ledger_timestamp_and_preserves_events() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_700_000_000);
+    let ctx = setup(&env);
+
+    ctx.registry.pause(&ctx.admin);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &EmergencyPaused {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin: ctx.admin.clone(),
+        },
+    );
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: true,
+            paused_at: Some(1_700_000_000),
+        }
+    );
+    assert!(ctx.registry.is_paused());
+}
+
+#[test]
+fn test_repeated_pause_preserves_original_timestamp_and_emits_no_event() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    ctx.registry.pause(&ctx.admin);
+
+    env.ledger().set_timestamp(2_000);
+    ctx.registry.pause(&ctx.admin);
+
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: true,
+            paused_at: Some(1_000),
+        }
+    );
+    assert!(ctx.registry.is_paused());
+}
+
+#[test]
+fn test_unpause_clears_timestamp_and_next_pause_records_new_timestamp() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    ctx.registry.pause(&ctx.admin);
+
+    env.ledger().set_timestamp(2_000);
+    ctx.registry.unpause(&ctx.admin);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &EmergencyUnpaused {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin: ctx.admin.clone(),
+        },
+    );
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+    assert!(!ctx.registry.is_paused());
+
+    // Repeated unpause stays a no-op and leaves the timestamp absent.
+    ctx.registry.unpause(&ctx.admin);
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+
+    env.ledger().set_timestamp(3_000);
+    ctx.registry.pause(&ctx.admin);
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: true,
+            paused_at: Some(3_000),
+        }
+    );
+}
+
+#[test]
+fn test_unauthorized_pause_and_unpause_do_not_change_timestamp() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let impostor = Address::generate(&env);
+
+    assert_eq!(
+        ctx.registry.try_pause(&impostor),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+
+    ctx.registry.pause(&ctx.admin);
+    env.ledger().set_timestamp(2_000);
+    assert_eq!(
+        ctx.registry.try_unpause(&impostor),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: true,
+            paused_at: Some(1_000),
+        }
+    );
+
+    ctx.registry.unpause(&ctx.admin);
+    assert_eq!(
+        ctx.registry.try_unpause(&impostor),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+}
+
+#[test]
+fn test_legacy_paused_state_without_timestamp_is_handled_safely() {
+    let env = Env::default();
+    env.ledger().set_timestamp(5_000);
+    let ctx = setup(&env);
+
+    // Simulate a registry paused by an older Wasm that only wrote the flag.
+    env.as_contract(&ctx.registry_id(), || {
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.storage().instance().remove(&DataKey::PausedAt);
+    });
+
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: true,
+            paused_at: None,
+        }
+    );
+    assert!(ctx.registry.is_paused());
+
+    // A repeated pause keeps the unknown start time unknown and writes nothing.
+    ctx.registry.pause(&ctx.admin);
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: true,
+            paused_at: None,
+        }
+    );
+
+    ctx.registry.unpause(&ctx.admin);
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+    assert!(!ctx.registry.is_paused());
+}
+
+#[test]
+fn test_stale_timestamp_without_pause_flag_is_not_reported() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    env.as_contract(&ctx.registry_id(), || {
+        env.storage().instance().set(&DataKey::PausedAt, &1_234u64);
+        env.storage().instance().remove(&DataKey::Paused);
+    });
+
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+}
+
+#[test]
+fn test_zero_ledger_timestamp_is_distinct_from_missing_timestamp() {
+    let env = Env::default();
+    env.ledger().set_timestamp(0);
+    let ctx = setup(&env);
+
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+
+    ctx.registry.pause(&ctx.admin);
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: true,
+            paused_at: Some(0),
+        }
+    );
+
+    ctx.registry.unpause(&ctx.admin);
+    assert_eq!(
+        ctx.registry.get_pause_state(),
+        PauseState {
+            paused: false,
+            paused_at: None,
+        }
+    );
+}
+
+#[test]
+fn test_get_pause_state_never_extends_ttl_or_writes_storage() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    ctx.registry.pause(&ctx.admin);
+    let registry_id = ctx.registry_id();
+
+    // Move to the first ledger where the instance entry is due for an
+    // extension, so a view that bumped it would be detected.
+    advance_until_bump_is_due(&env, LEDGER_BUMP_EXTEND);
+    let ttl_before = instance_ttl(&env, &registry_id);
+    assert_eq!(ttl_before, LEDGER_BUMP_THRESHOLD - 1);
+
+    let first = ctx.registry.get_pause_state();
+    assert_eq!(
+        first,
+        PauseState {
+            paused: true,
+            paused_at: Some(1_000),
+        }
+    );
+    assert_eq!(last_invocation(&env), (0, 0, 0));
+    assert_eq!(instance_ttl(&env, &registry_id), ttl_before);
+    assert!(env.events().all().events().is_empty());
+
+    // A second read is also a pure read: same answer, same TTL, no writes.
+    let second = ctx.registry.get_pause_state();
+    assert_eq!(second, first);
+    assert_eq!(last_invocation(&env), (0, 0, 0));
+    assert_eq!(instance_ttl(&env, &registry_id), ttl_before);
+    assert!(env.events().all().events().is_empty());
 }
 
 // ---------------------------------------------------------------------------

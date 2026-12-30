@@ -127,7 +127,7 @@ pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
     ConsumerLeasePage, EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
-    PendingAdminTransfer, PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade,
+    PauseState, PendingAdminTransfer, PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade,
     ProtocolConstants, ProviderLeasePage, ProviderServicePage, Service, ServiceLimits, ServicePage,
     ServiceStats, Settlement, SettlementFee, SettlementPreview, SettlementState,
     ThresholdUsageAttestation, UsageAttestation,
@@ -394,8 +394,12 @@ impl KeyLeaseRegistry {
     /// [`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay
     /// releasable during an incident.
     ///
+    /// Records the current ledger timestamp as the pause start, readable from
+    /// [`KeyLeaseRegistry::get_pause_state`].
+    ///
     /// Idempotent: calling `pause` on an already-paused registry returns
-    /// `Ok(())` without writing storage or emitting a second event.
+    /// `Ok(())` without writing storage or emitting a second event, so the
+    /// original pause timestamp is preserved.
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
@@ -403,6 +407,7 @@ impl KeyLeaseRegistry {
             return Ok(());
         }
         storage::set_paused(&env, true);
+        storage::set_paused_at(&env, env.ledger().timestamp());
         storage::extend_instance_ttl(&env);
         EmergencyPaused {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -414,6 +419,8 @@ impl KeyLeaseRegistry {
 
     /// Resume normal operations after an emergency pause. Admin only.
     ///
+    /// Clears the recorded pause timestamp along with the flag.
+    ///
     /// Idempotent: calling `unpause` on an unpaused registry returns `Ok(())`
     /// without writing storage or emitting a second event.
     pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
@@ -423,6 +430,7 @@ impl KeyLeaseRegistry {
             return Ok(());
         }
         storage::set_paused(&env, false);
+        storage::clear_paused_at(&env);
         storage::extend_instance_ttl(&env);
         EmergencyUnpaused {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -2962,6 +2970,24 @@ impl KeyLeaseRegistry {
     /// Return whether the registry is currently paused.
     pub fn is_paused(env: Env) -> bool {
         storage::is_paused(&env)
+    }
+
+    /// Return the current emergency pause state and when the pause began.
+    ///
+    /// `paused_at` is the ledger timestamp recorded when the registry entered
+    /// its current pause. It is `None` while unpaused, and also when a registry
+    /// paused before pause timestamps were stored has no recorded start time;
+    /// a missing timestamp is never replaced with the current time.
+    ///
+    /// Pure read: extends no TTL, writes no storage, and emits no events.
+    pub fn get_pause_state(env: Env) -> PauseState {
+        let paused = storage::is_paused(&env);
+        let paused_at = if paused {
+            storage::paused_at(&env)
+        } else {
+            None
+        };
+        PauseState { paused, paused_at }
     }
 
     /// Escrow balance owed to a lease, in token stroops, at the current ledger
